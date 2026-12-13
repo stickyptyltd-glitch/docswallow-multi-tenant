@@ -1,0 +1,78 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+.env.local
+.env.production
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+/var/log/
+
+# Database
+*.db
+*.sqlite3
+*.sqlite
+tenants/
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+*.whl
+
+# Test artifacts
+.coverage
+.pytest_cache/
+htmlcov/
+
+# Local dev data
+master.db
+docswallow.db
+data/
+originals/
+backups/
+inbox/
+
+# Embedded repos (Desktop projects)
+Desktop/
+DocSwallow-Transfer*/
+private-exports/
+website/
+desktop-gui/
+downloads/
+docswallow-test-documents/
+
+# Snap
+snap/
+
+# Cloudflare
+cloudflared/
+
+# IDE temp
+*.tmp
+*.temp
+
+# Keys/secrets
+*.pem
+*.key
+*.sig
+*.asc
+*.gpg
+
+# Local cookies
+cookies.txt

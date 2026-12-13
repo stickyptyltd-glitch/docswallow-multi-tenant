@@ -1,0 +1,1 @@
+"""DocSwallow tests package."""

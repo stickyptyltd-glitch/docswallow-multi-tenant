@@ -1,0 +1,810 @@
+"""
+Multi-Tenant DocSwallow Architecture
+=====================================
+
+Single Flask app, multiple isolated tenants.
+Each tenant gets:
+- Own SQLite database (tenant_<id>.db)
+- Own storage directory (tenants/<id>/originals/)
+- Own subdomain (tenant.docswallow.com) or path (/t/<id>/)
+- Own API keys for programmatic access
+"""
+
+import os
+import uuid
+import json
+import sqlite3
+import shutil
+import secrets
+from datetime import datetime, timedelta
+from pathlib import Path
+from functools import wraps
+from typing import Optional
+
+from flask import Flask, request, jsonify, g, session, redirect, url_for
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+
+# Optional imports (graceful degradation)
+try:
+    from apscheduler.schedulers.background import BackgroundScheduler
+    APSCHEDULER_AVAILABLE = True
+except ImportError:
+    APSCHEDULER_AVAILABLE = False
+
+try:
+    import stripe
+    STRIPE_AVAILABLE = True
+except ImportError:
+    STRIPE_AVAILABLE = False
+
+# ============================================================
+# CONFIG
+# ============================================================
+BASE_DIR = Path("/home/docswallow")
+TENANTS_DIR = BASE_DIR / "tenants"
+TENANTS_DIR.mkdir(exist_ok=True)
+
+TRIAL_DAYS = 14
+INACTIVE_DAYS = 7  # Delete if no login for this many days after trial
+
+# Stripe config (set via env vars)
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
+STRIPE_PUBLISHABLE_KEY = os.environ.get("STRIPE_PUBLISHABLE_KEY")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET")
+STRIPE_PRICE_FREE = os.environ.get("STRIPE_PRICE_FREE")  # $0/mo trial
+STRIPE_PRICE_PRO = os.environ.get("STRIPE_PRICE_PRO")     # $9/mo
+STRIPE_PRICE_TEAM = os.environ.get("STRIPE_PRICE_TEAM")   # $39/mo
+
+if STRIPE_SECRET_KEY and STRIPE_AVAILABLE:
+    stripe.api_key = STRIPE_SECRET_KEY
+
+# Email config (set via env vars)
+SMTP_HOST = os.environ.get("SMTP_HOST")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER")
+SMTP_PASS = os.environ.get("SMTP_PASS")
+EMAIL_FROM = os.environ.get("EMAIL_FROM", "noreply@docswallow.com")
+EMAIL_VERIFY_REQUIRED = os.environ.get("EMAIL_VERIFY_REQUIRED", "false").lower() == "true"
+
+# ============================================================
+# TENANT MODEL (stored in master DB)
+# ============================================================
+MASTER_DB = BASE_DIR / "master.db"
+
+def init_master_db():
+    """Initialize master tenant registry"""
+    conn = sqlite3.connect(MASTER_DB)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tenants (
+            id TEXT PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            subdomain TEXT UNIQUE,
+            status TEXT DEFAULT 'trial',  -- trial, active, expired, suspended
+            plan TEXT DEFAULT 'free',     -- free, pro, team
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            trial_ends_at TIMESTAMP,
+            last_login_at TIMESTAMP,
+            api_key TEXT UNIQUE,
+            storage_limit_mb INTEGER DEFAULT 500,
+            notes TEXT,
+            email_verified INTEGER DEFAULT 0,
+            verify_token TEXT,
+            stripe_customer_id TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_tenants_email ON tenants(email)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_tenants_subdomain ON tenants(subdomain)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_tenants_status ON tenants(status)
+    """)
+    conn.commit()
+    conn.close()
+
+# ============================================================
+# EMAIL & STRIPE HELPERS
+# ============================================================
+def send_email(to: str, subject: str, body: str) -> bool:
+    """Send email via SMTP. Returns True on success."""
+    if not all([SMTP_HOST, SMTP_USER, SMTP_PASS, EMAIL_FROM]):
+        print(f"[EMAIL] SMTP not configured, would send to {to}: {subject}")
+        return False
+    try:
+        import smtplib
+        from email.mime.text import MIMEText
+        from email.mime.multipart import MIMEMultipart
+        
+        msg = MIMEMultipart()
+        msg['From'] = EMAIL_FROM
+        msg['To'] = to
+        msg['Subject'] = subject
+        msg.attach(MIMEText(body, 'html'))
+        
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASS)
+            server.send_message(msg)
+        return True
+    except Exception as e:
+        print(f"[EMAIL] Failed to send to {to}: {e}")
+        return False
+
+def send_verification_email(email: str, token: str, base_url: str) -> bool:
+    """Send email verification link"""
+    verify_url = f"{base_url}/verify-email?token={token}"
+    subject = "Verify your DocSwallow account"
+    body = f"""
+    <html>
+    <body style="font-family: system-ui, sans-serif; line-height: 1.6; color: #152934;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h1 style="color: #075f59;">DocSwallow</h1>
+            <p>Welcome! Please verify your email address to activate your 14-day free trial.</p>
+            <p><a href="{verify_url}" style="display: inline-block; background: #075f59; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px;">Verify Email</a></p>
+            <p>Or copy this link: <br><small>{verify_url}</small></p>
+            <p>This link expires in 24 hours.</p>
+            <hr style="margin: 24px 0; border-color: #dce5e9;">
+            <p style="font-size: 12px; color: #3e5766;">If you didn't sign up for DocSwallow, you can ignore this email.</p>
+        </div>
+    </body>
+    </html>
+    """
+    return send_email(email, subject, body)
+
+def create_stripe_customer(email: str, tenant_id: str) -> Optional[str]:
+    """Create Stripe customer and return customer ID"""
+    if not (STRIPE_AVAILABLE and STRIPE_SECRET_KEY):
+        return None
+    try:
+        customer = stripe.Customer.create(
+            email=email,
+            metadata={"tenant_id": tenant_id}
+        )
+        return customer.id
+    except Exception as e:
+        print(f"[STRIPE] Failed to create customer: {e}")
+        return None
+
+def create_stripe_checkout_session(customer_id: str, price_id: str, success_url: str, cancel_url: str, tenant_id: str) -> Optional[str]:
+    """Create Stripe Checkout session and return session URL"""
+    if not (STRIPE_AVAILABLE and STRIPE_SECRET_KEY):
+        return None
+    try:
+        session = stripe.checkout.Session.create(
+            customer=customer_id,
+            payment_method_types=['card'],
+            line_items=[{'price': price_id, 'quantity': 1}],
+            mode='subscription',
+            success_url=success_url,
+            cancel_url=cancel_url,
+            metadata={'tenant_id': tenant_id}
+        )
+        return session.url
+    except Exception as e:
+        print(f"[STRIPE] Failed to create checkout session: {e}")
+        return None
+
+# ============================================================
+# TENANT PROVISIONING
+# ============================================================
+def create_tenant(email: str, subdomain: str = None, plan: str = "free", base_url: str = "") -> dict:
+    """Provision a new tenant with isolated DB and storage"""
+    tenant_id = str(uuid.uuid4())[:8]  # Short ID: abc12345
+    
+    if subdomain is None:
+        subdomain = f"tenant-{tenant_id}"
+    
+    # Create tenant directory structure
+    tenant_dir = TENANTS_DIR / tenant_id
+    storage_dir = tenant_dir / "originals"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Create tenant SQLite database
+    db_path = tenant_dir / f"{tenant_id}.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    
+    # Initialize DocSwallow schema
+    from docswallow.models import init_db
+    init_db(engine)
+    
+    # Create workspace and default collection
+    with Session(engine) as sess:
+        workspace_id = f"ws-{tenant_id}"
+        sess.execute(text("""
+            INSERT INTO docswallow_workspaces (id, name, owner, sensitivity, created_at)
+            VALUES (:id, :name, :owner, 'internal', :created_at)
+        """), {"id": workspace_id, "name": "My Workspace", "owner": email, "created_at": datetime.utcnow().isoformat()})
+        sess.execute(text("""
+            INSERT INTO docswallow_collections (id, workspace_id, name, purpose, sensitivity, created_at)
+            VALUES (:id, :workspace_id, :name, '', 'internal', :created_at)
+        """), {"id": f"default-{tenant_id}", "workspace_id": workspace_id, "name": "My Library", "created_at": datetime.utcnow().isoformat()})
+        sess.commit()
+    
+    # Generate API key
+    api_key = f"ds_{tenant_id}_{uuid.uuid4().hex[:24]}"
+    
+    # Calculate trial end
+    trial_ends = datetime.utcnow() + timedelta(days=TRIAL_DAYS)
+    
+    # Email verification token
+    verify_token = secrets.token_urlsafe(32) if EMAIL_VERIFY_REQUIRED else None
+    email_verified = 0 if EMAIL_VERIFY_REQUIRED else 1
+    
+    # Create Stripe customer
+    stripe_customer_id = create_stripe_customer(email, tenant_id)
+    
+    # Register in master DB
+    conn = sqlite3.connect(MASTER_DB)
+    conn.execute("""
+        INSERT INTO tenants (id, email, subdomain, status, plan, trial_ends_at, api_key, storage_limit_mb, email_verified, verify_token, stripe_customer_id)
+        VALUES (?, ?, ?, 'trial', ?, ?, ?, ?, ?, ?, ?)
+    """, (tenant_id, email, subdomain, plan, trial_ends.isoformat(), api_key, 
+          500 if plan == "free" else 5000, email_verified, verify_token, stripe_customer_id))
+    conn.commit()
+    conn.close()
+    
+    # Send verification email if required
+    if EMAIL_VERIFY_REQUIRED and verify_token and base_url:
+        send_verification_email(email, verify_token, base_url)
+    
+    return {
+        "tenant_id": tenant_id,
+        "email": email,
+        "subdomain": subdomain,
+        "status": "trial",
+        "plan": plan,
+        "trial_ends_at": trial_ends.isoformat(),
+        "api_key": api_key,
+        "login_url": f"https://{subdomain}.docswallow.com/login",
+        "api_base": f"https://{subdomain}.docswallow.com/api",
+        "storage_limit_mb": 500 if plan == "free" else 5000,
+        "email_verified": email_verified,
+        "stripe_customer_id": stripe_customer_id
+    }
+
+def get_tenant(tenant_id: str) -> Optional[dict]:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def get_tenant_by_subdomain(subdomain: str) -> Optional[dict]:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenants WHERE subdomain = ?", (subdomain,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def get_tenant_by_api_key(api_key: str) -> Optional[dict]:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenants WHERE api_key = ?", (api_key,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def update_tenant_login(tenant_id: str):
+    conn = sqlite3.connect(MASTER_DB)
+    conn.execute("UPDATE tenants SET last_login_at = ? WHERE id = ?", 
+                 (datetime.utcnow().isoformat(), tenant_id))
+    conn.commit()
+    conn.close()
+
+def set_tenant_status(tenant_id: str, status: str):
+    conn = sqlite3.connect(MASTER_DB)
+    conn.execute("UPDATE tenants SET status = ? WHERE id = ?", (status, tenant_id))
+    conn.commit()
+    conn.close()
+
+def delete_tenant(tenant_id: str, force: bool = False):
+    """Delete tenant data (use with caution)"""
+    tenant = get_tenant(tenant_id)
+    if not tenant:
+        return False
+    
+    if tenant['status'] == 'active' and not force:
+        raise ValueError("Cannot delete active tenant without force=True")
+    
+    # Remove tenant directory
+    tenant_dir = TENANTS_DIR / tenant_id
+    if tenant_dir.exists():
+        shutil.rmtree(tenant_dir)
+    
+    # Remove from master DB
+    conn = sqlite3.connect(MASTER_DB)
+    conn.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
+    conn.commit()
+    conn.close()
+    return True
+
+# ============================================================
+# TENANT MIDDLEWARE
+# ============================================================
+def get_tenant_db(tenant_id: str):
+    """Get SQLAlchemy engine for tenant"""
+    db_path = TENANTS_DIR / tenant_id / f"{tenant_id}.db"
+    return create_engine(f"sqlite:///{db_path}")
+
+def get_tenant_storage(tenant_id: str) -> Path:
+    """Get tenant's storage directory"""
+    return TENANTS_DIR / tenant_id / "originals"
+
+# ============================================================
+# TRIAL / CLEANUP JOBS
+# ============================================================
+def check_trials():
+    """Expire trials that have ended"""
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    
+    now = datetime.utcnow().isoformat()
+    expired = conn.execute("""
+        SELECT id, email FROM tenants 
+        WHERE status = 'trial' AND trial_ends_at < ?
+    """, (now,)).fetchall()
+    
+    for row in expired:
+        set_tenant_status(row['id'], 'expired')
+        print(f"Expired trial: {row['id']} ({row['email']})")
+    
+    conn.close()
+    return len(expired)
+
+def check_inactive():
+    """Delete expired/inactive tenants past grace period"""
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    
+    cutoff = (datetime.utcnow() - timedelta(days=INACTIVE_DAYS)).isoformat()
+    inactive = conn.execute("""
+        SELECT id, email, last_login_at FROM tenants 
+        WHERE status IN ('expired', 'trial') 
+        AND (last_login_at IS NULL OR last_login_at < ?)
+    """, (cutoff,)).fetchall()
+    
+    deleted = 0
+    for row in inactive:
+        try:
+            delete_tenant(row['id'], force=True)
+            print(f"Deleted inactive tenant: {row['id']} ({row['email']})")
+            deleted += 1
+        except Exception as e:
+            print(f"Failed to delete {row['id']}: {e}")
+    
+    conn.close()
+    return deleted
+
+def cleanup_job():
+    """Run all cleanup tasks"""
+    print(f"[{datetime.utcnow()}] Running cleanup...")
+    expired = check_trials()
+    deleted = check_inactive()
+    print(f"  Expired: {expired}, Deleted: {deleted}")
+
+# ============================================================
+# FLASK INTEGRATION
+# ============================================================
+def create_multi_tenant_app() -> Flask:
+    app = Flask(__name__)
+    app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+    
+    init_master_db()
+    
+    # Tenant resolution middleware
+    @app.before_request
+    def resolve_tenant():
+        # Skip for static files and health checks
+        if request.path.startswith("/static") or request.path == "/health":
+            return
+        
+        # Try to resolve tenant from subdomain
+        host = request.headers.get("Host", "").split(":")[0]
+        subdomain = host.split(".")[0] if "." in host else None
+        
+        # Or from path prefix /t/<tenant_id>/
+        if not subdomain and request.path.startswith("/t/"):
+            parts = request.path.split("/")
+            if len(parts) > 2:
+                subdomain = parts[2]
+        
+        # Or from session (for localhost testing)
+        tenant = None
+        session_tenant_id = session.get('tenant_id')
+        if session_tenant_id:
+            tenant = get_tenant(session_tenant_id)
+        
+        # Or from API key header
+        api_key = request.headers.get("X-API-Key")
+        
+        if not tenant and api_key:
+            tenant = get_tenant_by_api_key(api_key)
+        elif not tenant and subdomain and subdomain not in ["www", "api", "admin", "docs"]:
+            tenant = get_tenant_by_subdomain(subdomain)
+        
+        if tenant:
+            g.tenant = tenant
+            g.tenant_id = tenant['id']
+            g.tenant_db = get_tenant_db(tenant['id'])
+            g.tenant_storage = get_tenant_storage(tenant['id'])
+            
+            # Check trial status
+            if tenant['status'] == 'trial':
+                trial_end = datetime.fromisoformat(tenant['trial_ends_at'])
+                if datetime.utcnow() > trial_end:
+                    set_tenant_status(tenant['id'], 'expired')
+                    g.tenant['status'] = 'expired'
+            
+            # Update last login on successful auth
+            if request.path == "/login" and request.method == "POST":
+                update_tenant_login(tenant['id'])
+        else:
+            # No tenant - show signup/landing
+            g.tenant = None
+    
+    # Public routes (no tenant required)
+    @app.route("/")
+    def landing():
+        if g.tenant:
+            return redirect(url_for("dashboard"))
+        return """
+        <h1>DocSwallow</h1>
+        <p><a href="/signup">Start Free Trial</a> | <a href="/pricing">Pricing</a></p>
+        """
+    
+    @app.route("/signup", methods=["GET", "POST"])
+    def signup():
+        if request.method == "POST":
+            email = request.form.get("email", "").strip().lower()
+            subdomain = request.form.get("subdomain", "").strip().lower()
+            plan = request.form.get("plan", "free")
+            
+            if not email or "@" not in email:
+                return "Invalid email", 400
+            
+            # Check if email exists
+            conn = sqlite3.connect(MASTER_DB)
+            existing = conn.execute("SELECT id FROM tenants WHERE email = ?", (email,)).fetchone()
+            conn.close()
+            if existing:
+                return "Email already registered", 400
+            
+            # Validate subdomain
+            if subdomain:
+                import re
+                if not re.match(r'^[a-z0-9-]+$', subdomain) or len(subdomain) > 30:
+                    return "Subdomain must be lowercase letters, numbers, hyphens (max 30)", 400
+                
+                conn = sqlite3.connect(MASTER_DB)
+                existing = conn.execute("SELECT id FROM tenants WHERE subdomain = ?", (subdomain,)).fetchone()
+                conn.close()
+                if existing:
+                    return "Subdomain taken", 400
+            
+            # Create tenant
+            try:
+                base_url = request.url_root.rstrip('/')
+                tenant = create_tenant(email, subdomain, plan, base_url)
+            except Exception as e:
+                return f"Provisioning failed: {e}", 500
+            
+            if EMAIL_VERIFY_REQUIRED:
+                return """
+                <h2>Check Your Email</h2>
+                <p>We've sent a verification link to <strong>{}</strong>.</p>
+                <p>Click the link in the email to activate your 14-day free trial.</p>
+                <p><a href="/">← Back to home</a></p>
+                """.format(email)
+            
+            # Log them in
+            session['tenant_id'] = tenant['tenant_id']
+            return redirect(url_for("dashboard"))
+        
+        return """
+        <h2>Start Free Trial</h2>
+        <form method="POST">
+            <p><input name="email" type="email" placeholder="Email" required></p>
+            <p><input name="subdomain" placeholder="subdomain (optional)" pattern="[a-z0-9-]+"></p>
+            <p><select name="plan">
+                <option value="free">Free (14-day trial, 500MB)</option>
+                <option value="pro">Pro ($9/mo, 5GB)</option>
+                <option value="team">Team ($39/mo, 5 seats)</option>
+            </select></p>
+            <button type="submit">Create Account</button>
+        </form>
+        """
+    
+    @app.route("/verify-email")
+    def verify_email():
+        token = request.args.get("token", "")
+        if not token:
+            return "Invalid verification link", 400
+        
+        conn = sqlite3.connect(MASTER_DB)
+        conn.row_factory = sqlite3.Row
+        tenant = conn.execute("SELECT * FROM tenants WHERE verify_token = ?", (token,)).fetchone()
+        
+        if not tenant:
+            conn.close()
+            return "Invalid or expired verification link", 400
+        
+        # Check token age (24 hours)
+        from datetime import datetime, timedelta
+        created = datetime.fromisoformat(tenant['created_at'].replace('Z', '+00:00'))
+        if datetime.utcnow() - created > timedelta(hours=24):
+            conn.close()
+            return "Verification link expired. Please sign up again.", 400
+        
+        # Verify email
+        conn.execute("UPDATE tenants SET email_verified = 1, verify_token = NULL WHERE id = ?", (tenant['id'],))
+        conn.commit()
+        conn.close()
+        
+        return """
+        <h2>Email Verified!</h2>
+        <p>Your account is now active. You can <a href="/login">sign in</a> to start your 14-day free trial.</p>
+        """
+    
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if not g.tenant:
+            return redirect(url_for("signup"))
+        
+        # Check email verification
+        if EMAIL_VERIFY_REQUIRED and not g.tenant.get('email_verified'):
+            return """
+            <h2>Email Not Verified</h2>
+            <p>Please check your email and click the verification link before signing in.</p>
+            <p><a href="/">← Back</a></p>
+            """, 403
+        
+        if request.method == "POST":
+            # Simple auth - in production use proper password hashing
+            session['tenant_id'] = g.tenant['id']
+            update_tenant_login(g.tenant['id'])
+            return redirect(url_for("dashboard"))
+        
+        return f"""
+        <h2>Login to {g.tenant['subdomain']}.docswallow.com</h2>
+        <form method="POST">
+            <p><input name="email" type="email" placeholder="Email" value="{g.tenant['email']}" readonly></p>
+            <button type="submit">Sign In</button>
+        </form>
+        <p><a href="/">← Back</a></p>
+        """
+    
+    @app.route("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("landing"))
+    
+    # Protected routes (require tenant)
+    def require_tenant(f):
+        @wraps(f)
+        def wrapped(*args, **kwargs):
+            if not g.tenant:
+                return redirect(url_for("signup"))
+            if g.tenant['status'] in ['expired', 'suspended']:
+                return f"""
+                <h2>Account {g.tenant['status'].title()}</h2>
+                <p>Your trial has ended. <a href="/upgrade">Upgrade to continue</a>.</p>
+                <p>Data retained for {INACTIVE_DAYS} days.</p>
+                """, 403
+            return f(*args, **kwargs)
+        return wrapped
+    
+    @app.route("/dashboard")
+    @require_tenant
+    def dashboard():
+        tenant = g.tenant
+        
+        # Get stats from tenant DB
+        with Session(g.tenant_db) as sess:
+            doc_count = sess.execute(text("SELECT COUNT(*) FROM docswallow_documents")).scalar() or 0
+            coll_count = sess.execute(text("SELECT COUNT(*) FROM docswallow_collections")).scalar() or 0
+            
+            # Storage usage
+            storage_bytes = sum(f.stat().st_size for f in g.tenant_storage.rglob("*") if f.is_file())
+            storage_mb = storage_bytes / (1024 * 1024)
+        
+        days_left = 0
+        if tenant['status'] == 'trial':
+            trial_end = datetime.fromisoformat(tenant['trial_ends_at'])
+            days_left = max(0, (trial_end - datetime.utcnow()).days)
+        
+        return f"""
+        <h1>{tenant['subdomain']}.docswallow.com</h1>
+        <p>Plan: {tenant['plan']} | Status: {tenant['status']} 
+           {'| Trial: ' + str(days_left) + ' days left' if days_left else ''}</p>
+        <p>Documents: {doc_count} | Collections: {coll_count} | Storage: {storage_mb:.1f} MB / {tenant['storage_limit_mb']} MB</p>
+        <p><a href="/api/documents">API Docs</a> | <a href="/settings">Settings</a> | <a href="/logout">Logout</a></p>
+        <hr>
+        <h3>API Key</h3>
+        <code>{tenant['api_key']}</code>
+        <p>Use header: <code>X-API-Key: {tenant['api_key']}</code></p>
+        """
+    
+    @app.route("/settings")
+    @require_tenant
+    def settings():
+        tenant = g.tenant
+        return f"""
+        <h2>Settings for {tenant['subdomain']}</h2>
+        <p>Plan: {tenant['plan']} | Status: {tenant['status']}</p>
+        <p><a href="/upgrade">Upgrade Plan</a> | <a href="/dashboard">← Dashboard</a></p>
+        """
+    
+    @app.route("/upgrade", methods=["GET", "POST"])
+    @require_tenant
+    def upgrade():
+        tenant = g.tenant
+        
+        if request.method == "POST":
+            new_plan = request.form.get("plan")
+            
+            # Map plan to Stripe price ID
+            price_map = {
+                "pro": STRIPE_PRICE_PRO,
+                "team": STRIPE_PRICE_TEAM,
+                "free": STRIPE_PRICE_FREE
+            }
+            price_id = price_map.get(new_plan)
+            
+            if not price_id or not STRIPE_AVAILABLE or not STRIPE_SECRET_KEY:
+                # Fallback: direct upgrade without payment (dev mode)
+                conn = sqlite3.connect(MASTER_DB)
+                conn.execute("UPDATE tenants SET plan = ?, status = 'active' WHERE id = ?", 
+                            (new_plan, tenant['id']))
+                conn.commit()
+                conn.close()
+                return redirect(url_for("dashboard"))
+            
+            # Create or get Stripe customer
+            stripe_customer_id = tenant.get('stripe_customer_id')
+            if not stripe_customer_id:
+                stripe_customer_id = create_stripe_customer(tenant['email'], tenant['id'])
+                if stripe_customer_id:
+                    conn = sqlite3.connect(MASTER_DB)
+                    conn.execute("UPDATE tenants SET stripe_customer_id = ? WHERE id = ?", 
+                                (stripe_customer_id, tenant['id']))
+                    conn.commit()
+                    conn.close()
+            
+            if stripe_customer_id:
+                base_url = request.url_root.rstrip('/')
+                success_url = f"{base_url}/upgrade/success?session_id={{CHECKOUT_SESSION_ID}}"
+                cancel_url = f"{base_url}/upgrade"
+                checkout_url = create_stripe_checkout_session(
+                    stripe_customer_id, price_id, success_url, cancel_url, tenant['id']
+                )
+                if checkout_url:
+                    return redirect(checkout_url)
+            
+            return "Payment setup failed. Please try again or contact support.", 500
+        
+        return f"""
+        <h2>Upgrade Plan</h2>
+        <p>Current: {tenant['plan']} ({'trial' if tenant['status'] == 'trial' else tenant['status']})</p>
+        <form method="POST">
+            <select name="plan">
+                <option value="pro">Pro - $9/mo (5GB storage)</option>
+                <option value="team">Team - $39/mo (5 seats, shared collections)</option>
+            </select>
+            <button type="submit">Upgrade with Stripe</button>
+        </form>
+        <p><a href="/dashboard">← Dashboard</a></p>
+        """
+    
+    @app.route("/upgrade/success")
+    @require_tenant
+    def upgrade_success():
+        session_id = request.args.get("session_id")
+        if session_id and STRIPE_AVAILABLE and STRIPE_SECRET_KEY:
+            try:
+                checkout_session = stripe.checkout.Session.retrieve(session_id)
+                if checkout_session.payment_status == "paid":
+                    new_plan = checkout_session.metadata.get('plan', 'pro')
+                    conn = sqlite3.connect(MASTER_DB)
+                    conn.execute("UPDATE tenants SET plan = ?, status = 'active' WHERE id = ?", 
+                                (new_plan, g.tenant['id']))
+                    conn.commit()
+                    conn.close()
+            except Exception as e:
+                print(f"[STRIPE] Failed to verify session: {e}")
+        
+        return """
+        <h2>Upgrade Successful!</h2>
+        <p>Your subscription is now active.</p>
+        <p><a href="/dashboard">→ Go to Dashboard</a></p>
+        """
+    
+    @app.route("/stripe/webhook", methods=["POST"])
+    def stripe_webhook():
+        if not (STRIPE_AVAILABLE and STRIPE_WEBHOOK_SECRET):
+            return "Webhook not configured", 400
+        
+        payload = request.get_data()
+        sig_header = request.headers.get('Stripe-Signature')
+        
+        try:
+            event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+        except Exception as e:
+            print(f"[STRIPE] Webhook signature verification failed: {e}")
+            return "Invalid signature", 400
+        
+        # Handle subscription events
+        if event['type'] == 'customer.subscription.deleted':
+            sub = event['data']['object']
+            tenant_id = sub.metadata.get('tenant_id')
+            if tenant_id:
+                conn = sqlite3.connect(MASTER_DB)
+                conn.execute("UPDATE tenants SET plan = 'free', status = 'trial' WHERE id = ?", (tenant_id,))
+                conn.commit()
+                conn.close()
+        
+        elif event['type'] == 'invoice.payment_failed':
+            sub = event['data']['object']
+            tenant_id = sub.metadata.get('tenant_id')
+            if tenant_id:
+                conn = sqlite3.connect(MASTER_DB)
+                conn.execute("UPDATE tenants SET status = 'suspended' WHERE id = ?", (tenant_id,))
+                conn.commit()
+                conn.close()
+        
+        return "", 200
+    
+    # API routes (tenant-scoped)
+    @app.route("/api/health")
+    def health():
+        return jsonify({"status": "ok", "tenant": g.tenant['id'] if g.tenant else None})
+    
+    @app.route("/api/documents")
+    @require_tenant
+    def api_documents():
+        with Session(g.tenant_db) as sess:
+            docs = sess.execute(text("SELECT * FROM docswallow_documents")).fetchall()
+            return jsonify({"documents": [dict(d) for d in docs]})
+    
+    # Admin routes (for you)
+    @app.route("/admin/tenants")
+    def admin_tenants():
+        # Add auth in production!
+        conn = sqlite3.connect(MASTER_DB)
+        conn.row_factory = sqlite3.Row
+        tenants = conn.execute("SELECT * FROM tenants ORDER BY created_at DESC").fetchall()
+        conn.close()
+        
+        html = "<h1>All Tenants</h1><table border=1><tr><th>ID</th><th>Email</th><th>Subdomain</th><th>Plan</th><th>Status</th><th>Trial Ends</th><th>Last Login</th></tr>"
+        for t in tenants:
+            html += f"<tr><td>{t['id']}</td><td>{t['email']}</td><td>{t['subdomain']}</td><td>{t['plan']}</td><td>{t['status']}</td><td>{t['trial_ends_at'] or 'N/A'}</td><td>{t['last_login_at'] or 'Never'}</td></tr>"
+        html += "</table>"
+        return html
+    
+    @app.route("/admin/cleanup")
+    def admin_cleanup():
+        cleanup_job()
+        return "Cleanup done"
+    
+    # Start APScheduler for daily cleanup
+    if APSCHEDULER_AVAILABLE:
+        scheduler = BackgroundScheduler(daemon=True)
+        scheduler.add_job(cleanup_job, 'cron', hour=3, minute=0)  # Daily at 3 AM
+        scheduler.start()
+        print("[APScheduler] Started daily cleanup job (3 AM)")
+        import atexit
+        atexit.register(lambda: scheduler.shutdown())
+    else:
+        print("[APScheduler] Not available (pip install apscheduler)")
+    
+    return app
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+if __name__ == "__main__":
+    app = create_multi_tenant_app()
+    port = int(os.environ.get("PORT", "8765"))
+    app.run(host="0.0.0.0", port=port, debug=os.environ.get("FLASK_DEBUG", "false").lower() == "true")

@@ -1,0 +1,76 @@
+version: '3.8'
+
+services:
+  docswallow-mt:
+    build:
+      context: .
+      dockerfile: Dockerfile.mt
+    container_name: docswallow-mt
+    restart: unless-stopped
+    environment:
+      - DOCSWALLOW_TENANTS_ROOT=/data/tenants
+      - DOCSWALLOW_MASTER_DB=/data/master.db
+      - DOCSWALLOW_MAX_UPLOAD_BYTES=52428800
+      - DOCSWALLOW_SCAN_UPLOADS=true
+      - DOCSWALLOW_DEFAULT_RETENTION_DAYS=365
+      - SECRET_KEY=${SECRET_KEY:-changeme}
+      - EMAIL_VERIFY_REQUIRED=${EMAIL_VERIFY_REQUIRED:-false}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASS=${SMTP_PASS}
+      - EMAIL_FROM=${EMAIL_FROM:-noreply@docswallow.com}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - STRIPE_PRICE_FREE=${STRIPE_PRICE_FREE}
+      - STRIPE_PRICE_PRO=${STRIPE_PRICE_PRO}
+      - STRIPE_PRICE_TEAM=${STRIPE_PRICE_TEAM}
+    volumes:
+      - docswallow_data:/data
+      - ./multi_tenant_app.py:/app/multi_tenant_app.py:ro
+      - ./docswallow:/app/docswallow:ro
+    expose:
+      - "8765"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8765/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  nginx:
+    image: nginx:alpine
+    container_name: docswallow-mt-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.mt.conf:/etc/nginx/nginx.conf:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
+    depends_on:
+      - docswallow-mt
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: docswallow-mt-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --config /etc/cloudflared/config.yml
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    depends_on:
+      - nginx
+
+  certbot:
+    image: certbot/certbot
+    container_name: docswallow-mt-certbot
+    volumes:
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done'"
+
+volumes:
+  docswallow_data:
