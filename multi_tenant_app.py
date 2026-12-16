@@ -106,7 +106,9 @@ def init_master_db():
             stripe_customer_id TEXT,
             password_hash TEXT,
             reset_token TEXT,
-            reset_token_expires_at TIMESTAMP
+            reset_token_expires_at TIMESTAMP,
+            pending_email TEXT,
+            email_change_token TEXT
         )
     """)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(tenants)")}
@@ -114,6 +116,8 @@ def init_master_db():
         ("password_hash", "TEXT"),
         ("reset_token", "TEXT"),
         ("reset_token_expires_at", "TIMESTAMP"),
+        ("pending_email", "TEXT"),
+        ("email_change_token", "TEXT"),
     ):
         if col_name not in cols:
             conn.execute(f"ALTER TABLE tenants ADD COLUMN {col_name} {col_type}")
@@ -268,6 +272,25 @@ def send_team_invite_email(email: str, token: str, base_url: str, workspace: str
         <p><a href="{accept_url}">Accept invitation and set your password</a></p>
         <p>This link expires in 7 days. If you didn't expect this invitation,
         you can ignore this email.</p>
+    </body>
+    </html>
+    """
+    return send_email(email, subject, body)
+
+def send_email_change_email(email: str, token: str, base_url: str) -> bool:
+    """Send email-change confirmation link to the new address"""
+    confirm_url = f"{base_url}/settings/change-email/confirm?token={token}"
+    subject = "Confirm your new DocSwallow email"
+    body = f"""
+    <html>
+    <head><title>Confirm Email Change</title></head>
+    <body>
+        <h2>Confirm your new email</h2>
+        <p>A change of the contact email on your DocSwallow workspace was requested.
+        Click below to confirm <strong>{html.escape(email)}</strong> as the new email.
+        Your current email stays active until you confirm.</p>
+        <p><a href="{confirm_url}">Confirm new email</a></p>
+        <p>If you didn't request this, ignore this email — nothing will change.</p>
     </body>
     </html>
     """
@@ -875,6 +898,27 @@ def create_multi_tenant_app() -> Flask:
             g.tenant = None
     
     # Public routes (no tenant required)
+    @app.errorhandler(404)
+    def handle_404(e):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "Not Found"}), 404
+        return "<h2>Not Found</h2><p>The page you requested doesn't exist. <a href=\"/\">← Home</a></p>", 404
+
+    @app.errorhandler(500)
+    def handle_500(e):
+        print(f"[ERROR] {request.path}: {e}")
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "Internal Server Error"}), 500
+        return "<h2>Something went wrong</h2><p>An unexpected error occurred. Please try again shortly.</p>", 500
+
+    @app.route("/.well-known/security.txt")
+    def security_txt():
+        body = """Contact: mailto:security@docswallow.com
+Preferred-Languages: en
+Canonical: https://docswallow.com/.well-known/security.txt
+"""
+        return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
+
     @app.route("/robots.txt")
     def robots_txt():
         body = """User-agent: *
@@ -1488,6 +1532,8 @@ Sitemap: https://docswallow.com/sitemap.xml
             notice = "<p>API key rotated. Your old key no longer works; copy the new key from the dashboard.</p>"
         elif request.args.get("changed"):
             notice = "<p>Password changed.</p>"
+        elif request.args.get("email_change"):
+            notice = "<p>Confirmation email sent to the new address. Your current email stays active until you confirm.</p>"
         elif request.args.get("error"):
             notice = f"<p>{html.escape(request.args['error'])}</p>"
         owner = _is_owner_session()
@@ -1518,6 +1564,16 @@ Sitemap: https://docswallow.com/sitemap.xml
             <button type="submit">Delete Account</button>
         </form>
         """ if owner else ""
+        email_change_block = f"""
+        <h3>Change Email</h3>
+        <p>We will send a confirmation link to the new address. Your current email stays active until you confirm.</p>
+        <form method="POST" action="/settings/change-email">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <p><input name="new_email" type="email" placeholder="New email" required></p>
+            <p><input name="current_password" type="password" placeholder="Current password" required autocomplete="current-password"></p>
+            <button type="submit">Change Email</button>
+        </form>
+        """ if owner else ""
         member_note = "" if owner else "<p>You are signed in as a team member. Billing, plan changes, API-key rotation, and account deletion are restricted to the workspace owner.</p>"
         upgrade_link = '<a href="/upgrade">Upgrade Plan</a> | ' if owner else ""
         return f"""
@@ -1535,6 +1591,7 @@ Sitemap: https://docswallow.com/sitemap.xml
             <button type="submit">Change Password</button>
         </form>
         {billing_form}
+        {email_change_block}
         {delete_block}
         """
 
@@ -1631,6 +1688,63 @@ Sitemap: https://docswallow.com/sitemap.xml
         delete_tenant(tenant_id, force=True)
         return redirect(url_for("landing"))
 
+    @app.route("/settings/change-email", methods=["POST"])
+    @require_tenant
+    def change_email():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("settings", error="Only the workspace owner can change the account email."))
+        new_email = request.form.get("new_email", "").strip().lower()
+        current = request.form.get("current_password", "")
+        if not new_email or "@" not in new_email:
+            return redirect(url_for("settings", error="Enter a valid new email address."))
+        if new_email == g.tenant['email']:
+            return redirect(url_for("settings", error="That is already your current email."))
+        if not _verify_password(current, g.tenant.get('password_hash') or ""):
+            return redirect(url_for("settings", error="Current password is incorrect."))
+        if get_tenant_by_email(new_email) or get_seat_by_email(new_email):
+            return redirect(url_for("settings", error="That email is already registered."))
+        token = secrets.token_urlsafe(32)
+        conn = sqlite3.connect(MASTER_DB)
+        conn.execute(
+            "UPDATE tenants SET pending_email = ?, email_change_token = ? WHERE id = ?",
+            (new_email, token, g.tenant_id),
+        )
+        conn.commit()
+        conn.close()
+        send_email_change_email(new_email, token, request.url_root.rstrip('/'))
+        return redirect(url_for("settings", email_change="1"))
+
+    @app.route("/settings/change-email/confirm")
+    def change_email_confirm():
+        token = request.args.get("token", "")
+        if not token:
+            return "Invalid confirmation link", 400
+        conn = sqlite3.connect(MASTER_DB)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM tenants WHERE email_change_token = ?", (token,)).fetchone()
+        if not row:
+            conn.close()
+            return "Invalid or already-used confirmation link", 400
+        tenant = dict(row)
+        new_email = tenant.get('pending_email') or ""
+        if not new_email or get_tenant_by_email(new_email) or get_seat_by_email(new_email):
+            conn.close()
+            return "That email is no longer available.", 400
+        conn.execute(
+            "UPDATE tenants SET email = ?, pending_email = NULL, email_change_token = NULL WHERE id = ?",
+            (new_email, tenant['id']),
+        )
+        conn.commit()
+        conn.close()
+        if session.get('tenant_id') == tenant['id']:
+            session['user'] = new_email
+        return """
+        <h2>Email Updated</h2>
+        <p>Your account email is now <strong>{}</strong>. You can <a href="/login">sign in</a> with it.</p>
+        """.format(html.escape(new_email))
+
     @app.route("/team")
     @require_tenant
     def team():
@@ -1649,15 +1763,22 @@ Sitemap: https://docswallow.com/sitemap.xml
         owner = _is_owner_session()
         rows = ""
         for s in seats:
-            remove = ""
+            actions = ""
             if owner:
-                remove = (
+                if s['status'] == 'invited':
+                    actions += (
+                        '<form method="POST" action="/team/resend" style="display:inline">'
+                        f'<input type="hidden" name="csrf_token" value="{session["csrf_token"]}">'
+                        f'<input type="hidden" name="seat_id" value="{s["id"]}">'
+                        '<button type="submit">Resend</button></form> '
+                    )
+                actions += (
                     '<form method="POST" action="/team/remove" style="display:inline">'
                     f'<input type="hidden" name="csrf_token" value="{session["csrf_token"]}">'
                     f'<input type="hidden" name="seat_id" value="{s["id"]}">'
                     '<button type="submit">Remove</button></form>'
                 )
-            rows += f"<li>{html.escape(s['email'])} — {html.escape(s['status'])} {remove}</li>"
+            rows += f"<li>{html.escape(s['email'])} — {html.escape(s['status'])} {actions}</li>"
         invite_form = ""
         if owner:
             invite_form = f"""
@@ -1724,6 +1845,30 @@ Sitemap: https://docswallow.com/sitemap.xml
         conn.commit()
         conn.close()
         return redirect(url_for("team", removed="1"))
+
+    @app.route("/team/resend", methods=["POST"])
+    @require_tenant
+    def team_resend():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("team", error="Only the workspace owner can resend invitations."))
+        seat_id = request.form.get("seat_id", "")
+        seat = get_seat_by_id(seat_id)
+        if not seat or seat['tenant_id'] != g.tenant_id or seat['status'] != 'invited':
+            return redirect(url_for("team", error="That invitation is no longer pending."))
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.utcnow() + timedelta(days=7)).isoformat()
+        conn = sqlite3.connect(MASTER_DB)
+        conn.execute(
+            "UPDATE tenant_seats SET invite_token = ?, invite_expires_at = ? WHERE id = ?",
+            (token, expires, seat_id),
+        )
+        conn.commit()
+        conn.close()
+        base_url = request.url_root.rstrip('/')
+        send_team_invite_email(seat['email'], token, base_url, g.tenant['subdomain'])
+        return redirect(url_for("team", invited="1"))
 
     @app.route("/team/accept", methods=["GET", "POST"])
     def team_accept():

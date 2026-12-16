@@ -475,6 +475,146 @@ def test_member_api_actor_attribution(mt_env):
         assert sess["user"] == "boss@example.com"
 
 
+def test_error_pages_and_security_txt(mt_env):
+    mt, app = mt_env
+    app.add_url_rule("/boom-test", view_func=lambda: 1 / 0)
+    client = app.test_client()
+
+    resp = client.get("/no-such-page")
+    assert resp.status_code == 404
+    assert "Not Found" in resp.get_data(as_text=True)
+
+    resp = client.get("/api/no-such-thing")
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "Not Found"}
+
+    resp = client.get("/.well-known/security.txt")
+    assert resp.status_code == 200
+    assert "security@docswallow.com" in resp.get_data(as_text=True)
+
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+    resp = client.get("/boom-test")
+    assert resp.status_code == 500
+    assert "Something went wrong" in resp.get_data(as_text=True)
+
+
+def test_team_resend_invitation(mt_env):
+    mt, app = mt_env
+    owner = app.test_client()
+    _signup_plan(owner, "team")
+    csrf = _settings_csrf(owner)
+    resp = owner.post("/team/invite", data={"csrf_token": csrf, "email": "member@example.com"})
+    assert "invited=1" in resp.headers["Location"]
+    seat = _seat(mt, "member@example.com")
+    token1, seat_id = seat["invite_token"], seat["id"]
+    assert "Resend" in owner.get("/team").get_data(as_text=True)
+
+    resp = owner.post("/team/resend", data={"csrf_token": csrf, "seat_id": seat_id})
+    assert resp.status_code == 302 and "invited=1" in resp.headers["Location"]
+    token2 = _seat(mt, "member@example.com")["invite_token"]
+    assert token2 and token2 != token1
+
+    anon = app.test_client()
+    assert anon.get(f"/team/accept?token={token1}").status_code == 400
+    resp = anon.post(
+        "/team/accept",
+        data={"token": token2, "password": "member-pass-123", "confirm": "member-pass-123"},
+    )
+    assert resp.status_code == 302
+
+    # Resending an active seat is rejected.
+    resp = owner.post(
+        "/team/resend", data={"csrf_token": csrf, "seat_id": seat_id},
+        follow_redirects=True,
+    )
+    assert "no longer pending" in resp.get_data(as_text=True)
+
+    # Members cannot resend invitations.
+    member = app.test_client()
+    assert member.post(
+        "/login", data={"email": "member@example.com", "password": "member-pass-123"}
+    ).status_code == 302
+    mcsrf = _settings_csrf(member)
+    resp = member.post("/team/resend", data={"csrf_token": mcsrf, "seat_id": seat_id})
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+
+
+def test_owner_change_email_flow(mt_env):
+    mt, app = mt_env
+    owner = app.test_client()
+    _signup(owner)  # owner@example.com / test-password-123
+    csrf = _settings_csrf(owner)
+
+    resp = owner.post(
+        "/settings/change-email",
+        data={"csrf_token": csrf, "new_email": "newowner@example.com",
+              "current_password": "wrong-password"},
+    )
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_tenant_by_email("owner@example.com")["pending_email"] is None
+
+    resp = owner.post(
+        "/settings/change-email",
+        data={"csrf_token": csrf, "new_email": "owner@example.com",
+              "current_password": "test-password-123"},
+    )
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert "email_change=1" not in resp.headers["Location"]
+
+    resp = owner.post(
+        "/settings/change-email",
+        data={"csrf_token": csrf, "new_email": "newowner@example.com",
+              "current_password": "test-password-123"},
+    )
+    assert resp.status_code == 302 and "email_change=1" in resp.headers["Location"]
+    tenant = mt.get_tenant_by_email("owner@example.com")
+    assert tenant["pending_email"] == "newowner@example.com"
+    token = tenant["email_change_token"]
+    assert token
+
+    anon = app.test_client()
+    resp = anon.get(f"/settings/change-email/confirm?token={token}")
+    assert resp.status_code == 200 and "Email Updated" in resp.get_data(as_text=True)
+    assert mt.get_tenant_by_email("owner@example.com") is None
+    updated = mt.get_tenant_by_email("newowner@example.com")
+    assert updated["pending_email"] is None and updated["email_change_token"] is None
+
+    # Token is single-use.
+    assert anon.get(f"/settings/change-email/confirm?token={token}").status_code == 400
+
+    fresh = app.test_client()
+    assert fresh.post(
+        "/login", data={"email": "owner@example.com", "password": "test-password-123"}
+    ).status_code == 401
+    assert fresh.post(
+        "/login", data={"email": "newowner@example.com", "password": "test-password-123"}
+    ).status_code == 302
+
+
+def test_member_cannot_change_email_and_seat_conflict(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+
+    mcsrf = _settings_csrf(member)
+    resp = member.post(
+        "/settings/change-email",
+        data={"csrf_token": mcsrf, "new_email": "membernew@example.com",
+              "current_password": "member-pass-123"},
+    )
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_tenant_by_email("boss@example.com")["pending_email"] is None
+
+    # Owner cannot change to an email already used by a team seat.
+    ocsrf = _settings_csrf(owner)
+    resp = owner.post(
+        "/settings/change-email",
+        data={"csrf_token": ocsrf, "new_email": "member@example.com",
+              "current_password": "boss-password-123"},
+    )
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_tenant_by_email("boss@example.com")["pending_email"] is None
+
+
 # --- password login --------------------------------------------------------
 
 
