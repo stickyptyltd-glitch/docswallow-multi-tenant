@@ -14,6 +14,7 @@ import hashlib
 import html
 import os
 import tempfile
+import time
 import uuid
 import json
 import sqlite3
@@ -547,6 +548,28 @@ def cleanup_job():
 # ============================================================
 # ADMIN AUTH
 # ============================================================
+def _client_ip() -> str:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+# action -> (max attempts, window seconds). In-memory per process; with
+# multiple gunicorn workers the effective limit scales by worker count,
+# which is acceptable damping alongside PBKDF2 cost. Read dynamically so
+# tests can shrink limits.
+_RATE_LIMITS = {"login": (30, 60), "forgot-password": (10, 60), "signup": (10, 60)}
+_RATE_BUCKETS = {}
+
+def _rate_limited(action: str) -> bool:
+    limit, window = _RATE_LIMITS[action]
+    key = (action, _client_ip())
+    now = time.time()
+    hits = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window]
+    hits.append(now)
+    _RATE_BUCKETS[key] = hits
+    return len(hits) > limit
+
 def _csrf_ok() -> bool:
     token = request.form.get("csrf_token", "")
     expected = session.get("csrf_token", "")
@@ -606,6 +629,10 @@ def _tenant_id_from_stripe_object(obj) -> Optional[str]:
 # FLASK INTEGRATION
 # ============================================================
 def create_multi_tenant_app() -> Flask:
+    if os.environ.get("FLASK_DEBUG", "false").lower() != "true" and not os.environ.get("SECRET_KEY"):
+        raise RuntimeError(
+            "SECRET_KEY env var is required (or set FLASK_DEBUG=true for local dev)"
+        )
     app = Flask(__name__)
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-me")
     app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("DOCSWALLOW_MAX_UPLOAD_BYTES", "52428800"))
@@ -691,8 +718,63 @@ def create_multi_tenant_app() -> Flask:
         if g.tenant:
             return redirect(url_for("dashboard"))
         return """
-        <h1>DocSwallow</h1>
-        <p><a href="/signup">Start Free Trial</a> | <a href="/pricing">Pricing</a></p>
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>DocSwallow — Document Ingestion Service</title>
+          <style>
+            :root { --teal: #00d4aa; --teal-dark: #00b894; --bg: #fafafa; --text: #1a1a2e; --card: #fff; --border: #e5e7eb; }
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+            body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+            .hero { text-align: center; padding: 72px 20px 56px; background: linear-gradient(135deg, #f0fdf4 0%, #fff 100%); border-bottom: 1px solid var(--border); }
+            .hero .logo { font-size: 64px; margin-bottom: 16px; display: block; }
+            .hero h1 { font-size: 44px; margin-bottom: 14px; }
+            .hero p { font-size: 18px; color: #6b7280; max-width: 640px; margin: 0 auto 26px; line-height: 1.6; }
+            .btn { display: inline-block; padding: 12px 26px; border-radius: 8px; font-weight: 600; font-size: 16px; color: #fff; background: var(--teal-dark); text-decoration: none; margin: 0 6px; }
+            .btn-secondary { background: #fff; color: var(--teal-dark); border: 1px solid var(--teal-dark); }
+            .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px; padding: 48px 20px; max-width: 1100px; margin: 0 auto; width: 100%; }
+            .feature { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 32px; }
+            .feature .icon { font-size: 32px; display: block; margin-bottom: 12px; }
+            .feature h3 { margin-bottom: 10px; }
+            .feature p { color: #6b7280; line-height: 1.6; }
+            .footer { margin-top: auto; text-align: center; padding: 28px 20px; color: #9ca3af; font-size: 14px; border-top: 1px solid var(--border); }
+          </style>
+        </head>
+        <body>
+          <section class="hero">
+            <span class="logo">🐋</span>
+            <h1>DocSwallow</h1>
+            <p>Document ingestion, search, and review — hosted for you. Upload PDFs and documents, search with page-level citations, organize into collections, and integrate with a simple REST API.</p>
+            <a class="btn" href="/signup">Start Free Trial</a>
+            <a class="btn btn-secondary" href="/pricing">View Pricing</a>
+          </section>
+          <section class="features">
+            <div class="feature">
+              <span class="icon">📄</span>
+              <h3>PDF Import &amp; Search</h3>
+              <p>Upload PDFs with automatic text extraction and full-text passage search with page-level citations.</p>
+            </div>
+            <div class="feature">
+              <span class="icon">📁</span>
+              <h3>Collections &amp; Review</h3>
+              <p>Organize documents into collections and track review decisions across your library.</p>
+            </div>
+            <div class="feature">
+              <span class="icon">🔒</span>
+              <h3>Isolated Tenancy</h3>
+              <p>Every workspace gets its own database, storage, subdomain, and API key. Your documents stay yours.</p>
+            </div>
+            <div class="feature">
+              <span class="icon">⚙️</span>
+              <h3>REST API</h3>
+              <p>Programmatic access with your personal API key: upload, list, search, review, and export.</p>
+            </div>
+          </section>
+          <footer class="footer">DocSwallow — Start free, upgrade when you need more storage.</footer>
+        </body>
+        </html>
         """
 
     @app.route("/pricing")
@@ -740,6 +822,8 @@ def create_multi_tenant_app() -> Flask:
     @app.route("/signup", methods=["GET", "POST"])
     def signup():
         if request.method == "POST":
+            if _rate_limited("signup"):
+                return "Too many attempts. Please try again in a minute.", 429
             email = request.form.get("email", "").strip().lower()
             subdomain = request.form.get("subdomain", "").strip().lower()
             plan = request.form.get("plan", "free")
@@ -838,6 +922,8 @@ def create_multi_tenant_app() -> Flask:
     @app.route("/forgot-password", methods=["GET", "POST"])
     def forgot_password():
         if request.method == "POST":
+            if _rate_limited("forgot-password"):
+                return "Too many attempts. Please try again in a minute.", 429
             email = request.form.get("email", "").strip().lower()
             tenant = get_tenant_by_email(email) if email else None
             if tenant:
@@ -929,6 +1015,8 @@ def create_multi_tenant_app() -> Flask:
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "POST":
+            if _rate_limited("login"):
+                return "Too many attempts. Please try again in a minute.", 429
             email = request.form.get("email", "").strip().lower()
             password = request.form.get("password", "")
             # Resolve tenant by email (works on any host, incl. railway.app);
@@ -960,9 +1048,10 @@ def create_multi_tenant_app() -> Flask:
                 <p><a href="/">← Back</a></p>
                 """, 403
 
+            session.clear()
             session['tenant_id'] = tenant['id']
             session['user'] = tenant['email']
-            session.setdefault('csrf_token', secrets.token_urlsafe(32))
+            session['csrf_token'] = secrets.token_urlsafe(32)
             session.permanent = True
             update_tenant_login(tenant['id'])
             return redirect(url_for("dashboard"))

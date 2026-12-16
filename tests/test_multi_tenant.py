@@ -30,6 +30,7 @@ def mt_env(tmp_path, monkeypatch):
     monkeypatch.setenv("DOCSWALLOW_TENANTS_ROOT", str(tmp_path / "tenants"))
     monkeypatch.setenv("DOCSWALLOW_MASTER_DB", str(tmp_path / "master.db"))
     monkeypatch.setenv("DOCSWALLOW_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("SECRET_KEY", "test-secret-key")
     monkeypatch.setenv("EMAIL_VERIFY_REQUIRED", "false")
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET)
     monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
@@ -84,6 +85,54 @@ def _insert_tenant(mt, tenant_id, *, status="trial", trial_ends_days=13,
     )
     conn.commit()
     conn.close()
+
+
+# --- production guards / rate limiting / landing --------------------------
+
+
+def test_secret_key_required_in_production(mt_env, monkeypatch):
+    mt, app = mt_env
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setenv("FLASK_DEBUG", "false")
+    with pytest.raises(RuntimeError):
+        mt.create_multi_tenant_app()
+
+
+def test_login_rate_limit(mt_env, monkeypatch):
+    mt, app = mt_env
+    _signup(app.test_client())
+    monkeypatch.setitem(mt._RATE_LIMITS, "login", (3, 60))
+    anon = app.test_client()
+    for _ in range(3):
+        resp = anon.post("/login", data={"email": "owner@example.com", "password": "wrong-password"})
+        assert resp.status_code == 401
+    resp = anon.post("/login", data={"email": "owner@example.com", "password": "wrong-password"})
+    assert resp.status_code == 429
+
+
+def test_login_clears_pre_auth_session(mt_env):
+    mt, app = mt_env
+    _signup(app.test_client())
+    anon = app.test_client()
+    with anon.session_transaction() as sess:
+        sess["preauth_marker"] = "x"
+    resp = anon.post(
+        "/login", data={"email": "owner@example.com", "password": "test-password-123"}
+    )
+    assert resp.status_code == 302
+    with anon.session_transaction() as sess:
+        assert "preauth_marker" not in sess
+        assert sess.get("tenant_id")
+
+
+def test_landing_page(mt_env):
+    mt, app = mt_env
+    resp = app.test_client().get("/")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert "Start Free Trial" in body
+    assert "Isolated Tenancy" in body
+    assert "/pricing" in body
 
 
 # --- password login --------------------------------------------------------
