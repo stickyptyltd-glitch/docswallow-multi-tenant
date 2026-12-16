@@ -44,10 +44,10 @@ def mt_env(tmp_path, monkeypatch):
     api_bp_mod.build_service = orig_build_service
 
 
-def _signup(client, email="owner@example.com", subdomain="acme"):
+def _signup(client, email="owner@example.com", subdomain="acme", password="test-password-123"):
     resp = client.post(
         "/signup",
-        data={"email": email, "subdomain": subdomain, "plan": "free"},
+        data={"email": email, "subdomain": subdomain, "plan": "free", "password": password},
     )
     assert resp.status_code == 302
     return resp
@@ -83,6 +83,79 @@ def _insert_tenant(mt, tenant_id, *, status="trial", trial_ends_days=13,
     )
     conn.commit()
     conn.close()
+
+
+# --- password login --------------------------------------------------------
+
+
+def test_signup_rejects_short_password(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    resp = client.post(
+        "/signup",
+        data={"email": "short@example.com", "subdomain": "shorty",
+              "plan": "free", "password": "short"},
+    )
+    assert resp.status_code == 400
+
+
+def test_password_is_stored_hashed(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    tenant = mt.get_tenant_by_email("owner@example.com")
+    assert tenant["password_hash"].startswith("pbkdf2_sha256$600000$")
+    assert "test-password-123" not in tenant["password_hash"]
+    assert mt._verify_password("test-password-123", tenant["password_hash"])
+    assert not mt._verify_password("wrong-password", tenant["password_hash"])
+
+
+def test_login_requires_correct_password(mt_env):
+    mt, app = mt_env
+    _signup(app.test_client())
+
+    anon = app.test_client()
+    resp = anon.post("/login", data={"email": "owner@example.com", "password": "wrong-password"})
+    assert resp.status_code == 401
+
+    resp = anon.post("/login", data={"email": "nobody@example.com", "password": "test-password-123"})
+    assert resp.status_code == 401
+
+    resp = anon.post("/login", data={"email": "owner@example.com", "password": "test-password-123"})
+    assert resp.status_code == 302
+    assert "dashboard" in resp.headers["Location"]
+    dash = anon.get("/dashboard")
+    assert dash.status_code == 200
+    assert "acme.docswallow.com" in dash.get_data(as_text=True)
+
+
+def test_login_unverified_tenant_blocked(mt_env, monkeypatch):
+    mt, app = mt_env
+    monkeypatch.setattr(mt, "EMAIL_VERIFY_REQUIRED", True)
+    resp = app.test_client().post(
+        "/signup",
+        data={"email": "unverified@example.com", "subdomain": "unverified",
+              "plan": "free", "password": "test-password-123"},
+    )
+    assert resp.status_code == 200  # Check Your Email page
+
+    anon = app.test_client()
+    resp = anon.post(
+        "/login",
+        data={"email": "unverified@example.com", "password": "test-password-123"},
+    )
+    assert resp.status_code == 403
+
+
+def test_login_legacy_tenant_without_password_hash_rejected(mt_env):
+    mt, app = mt_env
+    _insert_tenant(mt, "legacy")
+    anon = app.test_client()
+    resp = anon.post(
+        "/login",
+        data={"email": "legacy@example.com", "password": "test-password-123"},
+    )
+    assert resp.status_code == 401
 
 
 # --- admin auth ------------------------------------------------------------

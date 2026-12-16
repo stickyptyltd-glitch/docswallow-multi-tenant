@@ -10,6 +10,7 @@ Each tenant gets:
 - Own API keys for programmatic access
 """
 
+import hashlib
 import os
 import uuid
 import json
@@ -95,9 +96,13 @@ def init_master_db():
             notes TEXT,
             email_verified INTEGER DEFAULT 0,
             verify_token TEXT,
-            stripe_customer_id TEXT
+            stripe_customer_id TEXT,
+            password_hash TEXT
         )
     """)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tenants)")}
+    if "password_hash" not in cols:
+        conn.execute("ALTER TABLE tenants ADD COLUMN password_hash TEXT")
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_tenants_email ON tenants(email)
     """)
@@ -226,9 +231,30 @@ def create_stripe_checkout_session(customer_id: str, price_id: str, success_url:
         return None
 
 # ============================================================
+# PASSWORD HELPERS
+# ============================================================
+def _hash_password(password: str) -> str:
+    """Hash with PBKDF2-HMAC-SHA256, format pbkdf2_sha256$iters$salt_hex$hash_hex."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000)
+    return f"pbkdf2_sha256$600000${salt.hex()}${dk.hex()}"
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, iters, salt_hex, hash_hex = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), bytes.fromhex(salt_hex), int(iters)
+        )
+        return secrets.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+# ============================================================
 # TENANT PROVISIONING
 # ============================================================
-def create_tenant(email: str, subdomain: str = None, plan: str = "free", base_url: str = "") -> dict:
+def create_tenant(email: str, subdomain: str = None, plan: str = "free", base_url: str = "", password: str = None) -> dict:
     """Provision a new tenant with isolated DB and storage"""
     tenant_id = str(uuid.uuid4())[:8]  # Short ID: abc12345
     
@@ -275,12 +301,13 @@ def create_tenant(email: str, subdomain: str = None, plan: str = "free", base_ur
     stripe_customer_id = create_stripe_customer(email, tenant_id)
     
     # Register in master DB
+    password_hash = _hash_password(password) if password else None
     conn = sqlite3.connect(MASTER_DB)
     conn.execute("""
-        INSERT INTO tenants (id, email, subdomain, status, plan, trial_ends_at, api_key, storage_limit_mb, email_verified, verify_token, stripe_customer_id)
-        VALUES (?, ?, ?, 'trial', ?, ?, ?, ?, ?, ?, ?)
-    """, (tenant_id, email, subdomain, plan, trial_ends.isoformat(), api_key, 
-          500 if plan == "free" else 5000, email_verified, verify_token, stripe_customer_id))
+        INSERT INTO tenants (id, email, subdomain, status, plan, trial_ends_at, api_key, storage_limit_mb, email_verified, verify_token, stripe_customer_id, password_hash)
+        VALUES (?, ?, ?, 'trial', ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (tenant_id, email, subdomain, plan, trial_ends.isoformat(), api_key,
+          500 if plan == "free" else 5000, email_verified, verify_token, stripe_customer_id, password_hash))
     conn.commit()
     conn.close()
     
@@ -307,6 +334,13 @@ def get_tenant(tenant_id: str) -> Optional[dict]:
     conn = sqlite3.connect(MASTER_DB)
     conn.row_factory = sqlite3.Row
     row = conn.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def get_tenant_by_email(email: str) -> Optional[dict]:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenants WHERE email = ?", (email.lower(),)).fetchone()
     conn.close()
     return dict(row) if row else None
 
@@ -575,10 +609,6 @@ def create_multi_tenant_app() -> Flask:
                 if datetime.utcnow() > trial_end:
                     set_tenant_status(tenant['id'], 'expired')
                     g.tenant['status'] = 'expired'
-            
-            # Update last login on successful auth
-            if request.path == "/login" and request.method == "POST":
-                update_tenant_login(tenant['id'])
         else:
             # No tenant - show signup/landing
             g.tenant = None
@@ -599,9 +629,12 @@ def create_multi_tenant_app() -> Flask:
             email = request.form.get("email", "").strip().lower()
             subdomain = request.form.get("subdomain", "").strip().lower()
             plan = request.form.get("plan", "free")
-            
+            password = request.form.get("password", "")
+
             if not email or "@" not in email:
                 return "Invalid email", 400
+            if len(password) < 8:
+                return "Password must be at least 8 characters", 400
             
             # Check if email exists
             conn = sqlite3.connect(MASTER_DB)
@@ -625,7 +658,7 @@ def create_multi_tenant_app() -> Flask:
             # Create tenant
             try:
                 base_url = request.url_root.rstrip('/')
-                tenant = create_tenant(email, subdomain, plan, base_url)
+                tenant = create_tenant(email, subdomain, plan, base_url, password=password)
             except Exception as e:
                 return f"Provisioning failed: {e}", 500
             
@@ -645,6 +678,7 @@ def create_multi_tenant_app() -> Flask:
         <h2>Start Free Trial</h2>
         <form method="POST">
             <p><input name="email" type="email" placeholder="Email" required></p>
+            <p><input name="password" type="password" placeholder="Password (min 8 characters)" required minlength="8" autocomplete="new-password"></p>
             <p><input name="subdomain" placeholder="subdomain (optional)" pattern="[a-z0-9-]+"></p>
             <p><select name="plan">
                 <option value="free">Free (14-day trial, 500MB)</option>
@@ -688,30 +722,56 @@ def create_multi_tenant_app() -> Flask:
     
     @app.route("/login", methods=["GET", "POST"])
     def login():
-        if not g.tenant:
-            return redirect(url_for("signup"))
-        
-        # Check email verification
-        if EMAIL_VERIFY_REQUIRED and not g.tenant.get('email_verified'):
-            return """
-            <h2>Email Not Verified</h2>
-            <p>Please check your email and click the verification link before signing in.</p>
-            <p><a href="/">← Back</a></p>
-            """, 403
-        
         if request.method == "POST":
-            # Simple auth - in production use proper password hashing
-            session['tenant_id'] = g.tenant['id']
-            update_tenant_login(g.tenant['id'])
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            # Resolve tenant by email (works on any host, incl. railway.app);
+            # fall back to host-resolved tenant when email omitted but matches.
+            tenant = get_tenant_by_email(email) if email else None
+            if tenant is None and g.tenant and email and g.tenant['email'] == email:
+                tenant = g.tenant
+            if tenant is None and not email and g.tenant:
+                tenant = g.tenant
+
+            stored_hash = tenant.get('password_hash') if tenant else None
+            if not tenant or not stored_hash or not _verify_password(password, stored_hash):
+                return """
+                <h2>Sign In</h2>
+                <p>Invalid email or password.</p>
+                <form method="POST">
+                    <p><input name="email" type="email" placeholder="Email" required></p>
+                    <p><input name="password" type="password" placeholder="Password" required></p>
+                    <button type="submit">Sign In</button>
+                </form>
+                """, 401
+
+            # Check email verification (after credentials, to avoid leaking
+            # account state to unauthenticated callers)
+            if EMAIL_VERIFY_REQUIRED and not tenant.get('email_verified'):
+                return """
+                <h2>Email Not Verified</h2>
+                <p>Please check your email and click the verification link before signing in.</p>
+                <p><a href="/">← Back</a></p>
+                """, 403
+
+            session['tenant_id'] = tenant['id']
+            session['user'] = tenant['email']
+            session.permanent = True
+            update_tenant_login(tenant['id'])
             return redirect(url_for("dashboard"))
         
+        prefilled = g.tenant['email'] if g.tenant else ""
+        heading = (
+            f"Login to {g.tenant['subdomain']}.docswallow.com" if g.tenant else "Sign In"
+        )
         return f"""
-        <h2>Login to {g.tenant['subdomain']}.docswallow.com</h2>
+        <h2>{heading}</h2>
         <form method="POST">
-            <p><input name="email" type="email" placeholder="Email" value="{g.tenant['email']}" readonly></p>
+            <p><input name="email" type="email" placeholder="Email" value="{prefilled}" required></p>
+            <p><input name="password" type="password" placeholder="Password" required autocomplete="current-password"></p>
             <button type="submit">Sign In</button>
         </form>
-        <p><a href="/">← Back</a></p>
+        <p><a href="/">← Back</a> | <a href="/signup">Create account</a></p>
         """
     
     @app.route("/logout")
