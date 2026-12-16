@@ -642,7 +642,13 @@ def create_multi_tenant_app() -> Flask:
     app.config["SESSION_COOKIE_SECURE"] = os.environ.get(
         "DOCSWALLOW_COOKIE_SECURE", "false" if _debug else "true"
     ).lower() == "true"
-    
+
+    # Railway terminates TLS at its edge; trust X-Forwarded-Proto so generated
+    # URLs (sitemap, email links, Stripe return URLs) use https, not http.
+    # Host/port are left alone: tenant resolution reads the Host header.
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
+
     init_master_db()
     
     # Tenant resolution middleware

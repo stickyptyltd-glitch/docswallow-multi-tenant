@@ -151,6 +151,10 @@ def test_robots_txt_and_sitemap(mt_env):
     body = resp.get_data(as_text=True)
     assert "/pricing</loc>" in body
     assert "/signup</loc>" in body
+
+    # Behind Railway's TLS edge, X-Forwarded-Proto must yield https locs.
+    resp = client.get("/sitemap.xml", headers={"X-Forwarded-Proto": "https"})
+    assert "<loc>https://" in resp.get_data(as_text=True)
     assert "/pricing" in body
 
 
