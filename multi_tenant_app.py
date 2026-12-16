@@ -1081,9 +1081,13 @@ def create_multi_tenant_app() -> Flask:
         def wrapped(*args, **kwargs):
             if not g.tenant:
                 return redirect(url_for("signup"))
-            # Upgrade flow stays reachable for expired/suspended tenants so
-            # they can pay to reactivate (also used after Stripe checkout).
-            if request.path.startswith("/upgrade"):
+            # Upgrade/billing/account-deletion stay reachable for
+            # expired/suspended tenants so they can pay to reactivate,
+            # manage their subscription, or delete their account.
+            if request.path.startswith("/upgrade") or request.path in (
+                "/settings/billing-portal",
+                "/settings/delete-account",
+            ):
                 return f(*args, **kwargs)
             if g.tenant['status'] in ['expired', 'suspended']:
                 return f"""
@@ -1135,7 +1139,7 @@ def create_multi_tenant_app() -> Flask:
         <p>Plan: {tenant['plan']} | Status: {tenant['status']}
            {'| Trial: ' + str(days_left) + ' days left' if days_left else ''}</p>
         <p>Documents: {doc_count} | Collections: {coll_count} | Storage: {storage_mb:.1f} MB / {tenant['storage_limit_mb']} MB</p>
-        <p><a href="/api/documents">API Docs</a> | <a href="/settings">Settings</a> | <a href="/logout">Logout</a></p>
+        <p><a href="/api/documents">API Docs</a> | <a href="/search">Search</a> | <a href="/settings">Settings</a> | <a href="/logout">Logout</a></p>
         <hr>
         {notice}
         <h3>Upload Document</h3>
@@ -1189,6 +1193,49 @@ def create_multi_tenant_app() -> Flask:
                     pass
             service.session.close()
     
+    @app.route("/search")
+    @require_tenant
+    def search_page():
+        q = request.args.get("q", "").strip()
+        results_html = ""
+        if q:
+            service = _tenant_build_service()
+            try:
+                with Session(g.tenant_db) as sess:
+                    coll_ids = [
+                        r[0] for r in sess.execute(
+                            text("SELECT id FROM docswallow_collections WHERE workspace_id = :ws"),
+                            {"ws": f"ws-{g.tenant_id}"},
+                        ).fetchall()
+                    ]
+                items = []
+                for cid in coll_ids:
+                    try:
+                        items.extend(
+                            service.search(q, f"ws-{g.tenant_id}", cid, g.tenant['email'], limit=5)
+                        )
+                    except Exception:
+                        continue
+                if items:
+                    results_html = "<ul>" + "".join(
+                        f"<li><strong>{html.escape(str(r['title']))}</strong> "
+                        f"({html.escape(str(r['citation']))})<br>{html.escape(str(r['excerpt']))}</li>"
+                        for r in items
+                    ) + "</ul>"
+                else:
+                    results_html = "<p>No results found.</p>"
+            finally:
+                service.session.close()
+        return f"""
+        <h2>Search Documents</h2>
+        <form method="GET" action="/search">
+            <p><input name="q" type="text" placeholder="Search text..." value="{html.escape(q)}" required></p>
+            <button type="submit">Search</button>
+        </form>
+        {results_html}
+        <p><a href="/dashboard">← Dashboard</a></p>
+        """
+
     @app.route("/settings")
     @require_tenant
     def settings():
@@ -1201,6 +1248,16 @@ def create_multi_tenant_app() -> Flask:
             notice = "<p>Password changed.</p>"
         elif request.args.get("error"):
             notice = f"<p>{html.escape(request.args['error'])}</p>"
+        billing_form = ""
+        if tenant.get('stripe_customer_id'):
+            billing_form = f"""
+            <h3>Billing</h3>
+            <p>Manage your subscription, payment method, and invoices in the Stripe billing portal.</p>
+            <form method="POST" action="/settings/billing-portal">
+                <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+                <button type="submit">Manage Billing</button>
+            </form>
+            """
         return f"""
         <h2>Settings for {tenant['subdomain']}</h2>
         <p>Plan: {tenant['plan']} | Status: {tenant['status']}</p>
@@ -1218,6 +1275,14 @@ def create_multi_tenant_app() -> Flask:
             <p><input name="current_password" type="password" placeholder="Current password" required autocomplete="current-password"></p>
             <p><input name="new_password" type="password" placeholder="New password (min 8 characters)" required minlength="8" autocomplete="new-password"></p>
             <button type="submit">Change Password</button>
+        </form>
+        {billing_form}
+        <h3>Delete Account</h3>
+        <p>This permanently deletes your workspace, all documents, and your API key. This cannot be undone.</p>
+        <form method="POST" action="/settings/delete-account" onsubmit="return confirm('Delete your DocSwallow account and all documents permanently?');">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <p><input name="password" type="password" placeholder="Confirm your password" required autocomplete="current-password"></p>
+            <button type="submit">Delete Account</button>
         </form>
         """
 
@@ -1254,6 +1319,44 @@ def create_multi_tenant_app() -> Flask:
         conn.close()
         return redirect(url_for("settings", changed="1"))
     
+    @app.route("/settings/billing-portal", methods=["POST"])
+    @require_tenant
+    def billing_portal():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        customer_id = g.tenant.get('stripe_customer_id')
+        if not (STRIPE_AVAILABLE and STRIPE_SECRET_KEY and customer_id):
+            return redirect(url_for("settings", error="No billing account found. Upgrade a plan first."))
+        try:
+            portal_session = stripe.billing_portal.Session.create(
+                customer=customer_id,
+                return_url=url_for("settings", _external=True),
+            )
+            return redirect(portal_session.url)
+        except Exception as e:
+            print(f"[STRIPE] Billing portal failed for tenant {g.tenant_id}: {e}")
+            return redirect(url_for("settings", error="Billing portal is not available right now."))
+
+    @app.route("/settings/delete-account", methods=["POST"])
+    @require_tenant
+    def delete_account():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        password = request.form.get("password", "")
+        stored = g.tenant.get('password_hash') or ""
+        if not _verify_password(password, stored):
+            return redirect(url_for("settings", error="Password is incorrect. Account not deleted."))
+        customer_id = g.tenant.get('stripe_customer_id')
+        if customer_id and STRIPE_AVAILABLE and STRIPE_SECRET_KEY:
+            try:
+                stripe.Customer.delete(customer_id)
+            except Exception as e:
+                print(f"[STRIPE] Failed to delete customer {customer_id} on account deletion: {e}")
+        tenant_id = g.tenant_id
+        session.clear()
+        delete_tenant(tenant_id, force=True)
+        return redirect(url_for("landing"))
+
     @app.route("/upgrade", methods=["GET", "POST"])
     @require_tenant
     def upgrade():

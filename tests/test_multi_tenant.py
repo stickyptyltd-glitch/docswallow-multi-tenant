@@ -431,6 +431,110 @@ def test_send_email_uses_resend_api_when_configured(mt_env, monkeypatch):
     assert "docswallow.com" in captured["json"]["from"]
 
 
+# --- billing portal / search / account deletion ---------------------------
+
+
+def _settings_csrf(client):
+    html = client.get("/settings").get_data(as_text=True)
+    match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+    assert match, "CSRF token not found on settings page"
+    return match.group(1)
+
+
+def test_billing_portal_redirects_to_stripe(mt_env, monkeypatch):
+    pytest.importorskip("stripe")
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+
+    # No Stripe customer yet -> back to settings with an error.
+    _set_tenant_field(mt, "owner@example.com", "stripe_customer_id", None)
+    csrf = _settings_csrf(client)
+    resp = client.post("/settings/billing-portal", data={"csrf_token": csrf})
+    assert resp.status_code == 302
+    assert "error=" in resp.headers["Location"]
+
+    _set_tenant_field(mt, "owner@example.com", "stripe_customer_id", "cus_test123")
+    monkeypatch.setattr(mt, "STRIPE_AVAILABLE", True)
+    monkeypatch.setattr(mt, "STRIPE_SECRET_KEY", "sk_test_fake")
+    captured = {}
+
+    class FakePortalSession:
+        url = "https://billing.stripe.com/test-session"
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return FakePortalSession()
+
+    monkeypatch.setattr(mt.stripe.billing_portal.Session, "create", staticmethod(fake_create))
+    csrf = _settings_csrf(client)
+    resp = client.post("/settings/billing-portal", data={"csrf_token": csrf})
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "https://billing.stripe.com/test-session"
+    assert captured["customer"] == "cus_test123"
+
+
+def test_search_page_finds_uploaded_document(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    key = _api_key(client)
+    tid = key.split("_")[1]
+    resp = client.post(
+        "/api/documents",
+        data={
+            "file": (io.BytesIO(b"The platypus is an egg-laying mammal.\n"), "animals.txt"),
+            "collection_id": f"default-{tid}",
+        },
+        headers={"X-API-Key": key},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 201
+
+    body = client.get("/search?q=platypus").get_data(as_text=True)
+    assert client.get("/search?q=platypus").status_code == 200
+    assert "platypus" in body
+    assert "page=1" in body
+
+    body = client.get("/search?q=zzznotfoundterm").get_data(as_text=True)
+    assert "No results found" in body
+
+
+def test_delete_account_requires_password_and_removes_tenant(mt_env, monkeypatch):
+    pytest.importorskip("stripe")
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    _set_tenant_field(mt, "owner@example.com", "stripe_customer_id", "cus_del123")
+    monkeypatch.setattr(mt, "STRIPE_AVAILABLE", True)
+    monkeypatch.setattr(mt, "STRIPE_SECRET_KEY", "sk_test_fake")
+    deleted_customers = []
+    monkeypatch.setattr(
+        mt.stripe.Customer, "delete",
+        staticmethod(lambda cid: deleted_customers.append(cid)),
+    )
+
+    csrf = _settings_csrf(client)
+    resp = client.post(
+        "/settings/delete-account",
+        data={"csrf_token": csrf, "password": "wrong-password"},
+        follow_redirects=True,
+    )
+    assert "Password is incorrect" in resp.get_data(as_text=True)
+    assert mt.get_tenant_by_email("owner@example.com") is not None
+    assert deleted_customers == []
+
+    csrf = _settings_csrf(client)
+    resp = client.post(
+        "/settings/delete-account",
+        data={"csrf_token": csrf, "password": "test-password-123"},
+    )
+    assert resp.status_code == 302
+    assert deleted_customers == ["cus_del123"]
+    assert mt.get_tenant_by_email("owner@example.com") is None
+    assert client.get("/dashboard").status_code == 302
+
+
 # --- expiry enforcement / quota / settings --------------------------------
 
 
