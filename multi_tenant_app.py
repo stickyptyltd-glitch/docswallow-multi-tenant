@@ -67,6 +67,9 @@ SMTP_USER = os.environ.get("SMTP_USER")
 SMTP_PASS = os.environ.get("SMTP_PASS")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "noreply@docswallow.com")
 EMAIL_VERIFY_REQUIRED = os.environ.get("EMAIL_VERIFY_REQUIRED", "false").lower() == "true"
+# Resend HTTP API key. Preferred over SMTP: many PaaS (incl. Railway) block
+# or time out outbound SMTP ports, while HTTPS always works.
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 
 # ============================================================
 # TENANT MODEL (stored in master DB)
@@ -111,7 +114,36 @@ def init_master_db():
 # EMAIL & STRIPE HELPERS
 # ============================================================
 def send_email(to: str, subject: str, body: str) -> bool:
-    """Send email via SMTP. Returns True on success."""
+    """Send email. Returns True on success.
+
+    Uses the Resend HTTP API when RESEND_API_KEY is set (SMTP egress is
+    blocked/times out on some PaaS), otherwise falls back to SMTP.
+    """
+    if RESEND_API_KEY:
+        try:
+            import json as _json
+            import urllib.request
+
+            payload = _json.dumps({
+                "from": f"DocSwallow <{EMAIL_FROM}>",
+                "to": [to],
+                "subject": subject,
+                "html": body,
+            }).encode()
+            req = urllib.request.Request(
+                "https://api.resend.com/emails",
+                data=payload,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {RESEND_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status in (200, 201)
+        except Exception as e:
+            print(f"[EMAIL] Resend API failed to {to}: {e}")
+            return False
     if not all([SMTP_HOST, SMTP_USER, SMTP_PASS, EMAIL_FROM]):
         print(f"[EMAIL] SMTP not configured, would send to {to}: {subject}")
         return False

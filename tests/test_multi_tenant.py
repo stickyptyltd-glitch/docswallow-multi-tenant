@@ -33,6 +33,7 @@ def mt_env(tmp_path, monkeypatch):
     monkeypatch.setenv("EMAIL_VERIFY_REQUIRED", "false")
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET)
     monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
 
     import multi_tenant_app as mt
 
@@ -199,6 +200,40 @@ def test_webhook_rejects_bad_signature(mt_env):
         headers={"Stripe-Signature": "t=1,v1=deadbeef"},
     )
     assert resp.status_code == 400
+
+
+# --- email sending ---------------------------------------------------------
+
+
+def test_send_email_uses_resend_api_when_configured(mt_env, monkeypatch):
+    """send_email must prefer the HTTPS API (Railway blocks SMTP egress)."""
+    import urllib.request
+
+    mt, app = mt_env
+    monkeypatch.setattr(mt, "RESEND_API_KEY", "re_test_key")
+    captured = {}
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["auth"] = req.get_header("Authorization")
+        captured["payload"] = json.loads(req.data.decode())
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert mt.send_email("a@example.com", "Verify", "<p>link</p>") is True
+    assert captured["url"] == "https://api.resend.com/emails"
+    assert captured["auth"] == "Bearer re_test_key"
+    assert captured["payload"]["to"] == ["a@example.com"]
+    assert "docswallow.com" in captured["payload"]["from"]
 
 
 # --- tenant-scoped document API -------------------------------------------
