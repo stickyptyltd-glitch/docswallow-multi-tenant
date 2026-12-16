@@ -1,0 +1,4 @@
+-r requirements.txt
+gunicorn==27.0.1
+apscheduler==3.11.3
+stripe==17.1.0

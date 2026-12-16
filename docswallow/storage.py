@@ -8,12 +8,16 @@ by SHA-256 for idempotent, resumable ingestion.
 from __future__ import annotations
 
 import hashlib
+import mimetypes
 import os
 import shutil
 from dataclasses import dataclass
 from typing import Optional
 
-import magic
+try:
+    import magic
+except Exception:  # libmagic native library unavailable (e.g. minimal containers)
+    magic = None
 
 from .config import DocSwallowConfig
 from .exceptions import StorageError, ValidationError
@@ -35,6 +39,9 @@ class Storage:
         os.makedirs(self.originals_dir, exist_ok=True)
 
     def _detect_mime(self, file_path: str) -> str:
+        if magic is None:
+            guessed, _ = mimetypes.guess_type(file_path)
+            return guessed or "application/octet-stream"
         try:
             return magic.from_file(file_path, mime=True) or "application/octet-stream"
         except Exception as exc:  # pragma: no cover - magic backend dependent

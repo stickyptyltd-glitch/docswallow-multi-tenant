@@ -1,36 +1,23 @@
-# DocSwallow Multi-Tenant Dockerfile
-FROM python:3.13-slim
+# DocSwallow Multi-Tenant Dockerfile (Railway / Docker)
+# libmagic1 is required by python-magic (docswallow/storage.py).
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libmagic1 \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user
-RUN useradd -r -s /bin/bash -d /app -m docswallow
-
-# Copy requirements first for caching
-COPY requirements-lock.txt .
+COPY requirements.txt requirements-railway.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements-lock.txt && \
-    pip install --no-cache-dir gunicorn apscheduler stripe
+    pip install --no-cache-dir -r requirements-railway.txt
 
-# Copy application code
-COPY multi_tenant_app.py .
+COPY multi_tenant_app.py ./
 COPY docswallow/ ./docswallow/
 
-# Create data directories
-RUN mkdir -p /data/tenants /data/backups && \
-    chown -R docswallow:docswallow /app /data
-
-USER docswallow
+RUN mkdir -p /data/tenants
 
 EXPOSE 8765
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8765/api/health || exit 1
-
-CMD ["gunicorn", "--bind", "0.0.0.0:8765", "--workers", "4", "--timeout", "120", "multi_tenant_app:create_multi_tenant_app()"]
+CMD gunicorn --bind 0.0.0.0:${PORT:-8765} --workers 2 --timeout 120 'multi_tenant_app:create_multi_tenant_app()'
