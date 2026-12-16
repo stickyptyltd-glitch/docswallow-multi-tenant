@@ -1,5 +1,29 @@
 # DocSwallow Production Deployment
 
+## Current production topology (2026-12-16)
+
+The public multi-tenant SaaS is deployed on Railway (service
+`docswallow-multi-tenant`), **not** via the Cloudflare Tunnel described below:
+
+- `docswallow.com` (apex) — Railway custom domain `e59fff29-673c-42d1-9155-2d8d5024b683`,
+  Cloudflare CNAME `@` → `ygbkkwnr.up.railway.app` (DNS-only, TTL 120), certificate valid.
+- `*.docswallow.com` — tenant subdomains, Railway wildcard domain, CNAME `*` →
+  `icco1xpt.up.railway.app` (DNS-only).
+- `www.docswallow.com` — 301 redirect to the apex (Cloudflare dynamic redirect rule),
+  because the Railway plan allows 2 custom domains per service (wildcard + apex).
+- The tunnel (`a70c89b9-ff38-4f26-8ffd-874051c7297e.cfargotunnel.com`) and the local
+  pilot behind it are untouched and remain reachable locally only.
+
+Rollback to the pilot site: set the apex CNAME back to
+`a70c89b9-ff38-4f26-8ffd-874051c7297e.cfargotunnel.com` (proxied) and delete the
+`www` redirect rule in Cloudflare (zone rulesets, `http_request_dynamic_redirect` phase).
+
+Uptime checks: `monitor_uptime.sh` (cron, every 5 min) verifies the apex, Railway,
+and wildcard health endpoints and logs failures to `uptime.log`.
+
+The rest of this document describes the single-user pilot deployment (Docker +
+Cloudflare Tunnel), which is no longer the public entry point.
+
 ## Quick Start (Docker)
 
 ```bash

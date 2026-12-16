@@ -132,6 +132,25 @@ def test_landing_page(mt_env):
     body = resp.get_data(as_text=True)
     assert "Start Free Trial" in body
     assert "Isolated Tenancy" in body
+
+
+def test_robots_txt_and_sitemap(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+
+    resp = client.get("/robots.txt")
+    assert resp.status_code == 200
+    assert resp.content_type.startswith("text/plain")
+    body = resp.get_data(as_text=True)
+    assert "Disallow: /api/" in body
+    assert "Disallow: /settings" in body
+    assert "Sitemap: https://docswallow.com/sitemap.xml" in body
+
+    resp = client.get("/sitemap.xml")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert "/pricing</loc>" in body
+    assert "/signup</loc>" in body
     assert "/pricing" in body
 
 

@@ -713,6 +713,33 @@ def create_multi_tenant_app() -> Flask:
             g.tenant = None
     
     # Public routes (no tenant required)
+    @app.route("/robots.txt")
+    def robots_txt():
+        body = """User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin/
+Disallow: /dashboard
+Disallow: /settings
+Disallow: /search
+Disallow: /verify-email
+Disallow: /reset-password
+Disallow: /forgot-password
+Sitemap: https://docswallow.com/sitemap.xml
+"""
+        return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+    @app.route("/sitemap.xml")
+    def sitemap_xml():
+        base = request.host_url.rstrip("/")
+        urls = "".join(f"<url><loc>{base}{p}</loc></url>" for p in ("/", "/pricing", "/signup", "/login"))
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            f"{urls}</urlset>"
+        )
+        return body, 200, {"Content-Type": "application/xml; charset=utf-8"}
+
     @app.route("/")
     def landing():
         if g.tenant:
