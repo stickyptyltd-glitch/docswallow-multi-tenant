@@ -446,6 +446,7 @@ def _tenant_build_service():
     and storage root, not from actor checks (service RBAC is a placeholder).
     """
     from docswallow.config import DocSwallowConfig
+    from docswallow.exceptions import ValidationError
     from docswallow.service import DocSwallowService
     from sqlalchemy.orm import Session as SASession
 
@@ -462,7 +463,28 @@ def _tenant_build_service():
     )
     sess = SASession(g.tenant_db)
     g.docswallow_session = sess
-    return DocSwallowService(config, sess)
+    service = DocSwallowService(config, sess)
+
+    # Enforce the plan storage quota (storage_limit_mb) on ingest. The
+    # tenant dir includes the tenant DB file; negligible at plan scale.
+    _orig_ingest = service.ingest_upload
+
+    def _ingest_with_quota(collection_id, source_path, filename, actor):
+        try:
+            limit_mb = int(g.tenant['storage_limit_mb'])
+        except Exception:
+            limit_mb = 500
+        used = sum(p.stat().st_size for p in tenant_dir.rglob("*") if p.is_file())
+        incoming = os.path.getsize(source_path)
+        if used + incoming > limit_mb * 1024 * 1024:
+            raise ValidationError(
+                f"Storage quota exceeded ({limit_mb} MB plan limit). "
+                "Upgrade your plan or delete documents."
+            )
+        return _orig_ingest(collection_id, source_path, filename, actor=actor)
+
+    service.ingest_upload = _ingest_with_quota
+    return service
 
 # ============================================================
 # TRIAL / CLEANUP JOBS
@@ -525,6 +547,11 @@ def cleanup_job():
 # ============================================================
 # ADMIN AUTH
 # ============================================================
+def _csrf_ok() -> bool:
+    token = request.form.get("csrf_token", "")
+    expected = session.get("csrf_token", "")
+    return bool(token and expected and secrets.compare_digest(token, expected))
+
 def _require_admin():
     """Gate platform admin routes behind DOCSWALLOW_ADMIN_TOKEN.
 
@@ -582,6 +609,12 @@ def create_multi_tenant_app() -> Flask:
     app = Flask(__name__)
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-me")
     app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("DOCSWALLOW_MAX_UPLOAD_BYTES", "52428800"))
+    _debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = os.environ.get(
+        "DOCSWALLOW_COOKIE_SECURE", "false" if _debug else "true"
+    ).lower() == "true"
     
     init_master_db()
     
@@ -643,6 +676,11 @@ def create_multi_tenant_app() -> Flask:
                 if datetime.utcnow() > trial_end:
                     set_tenant_status(tenant['id'], 'expired')
                     g.tenant['status'] = 'expired'
+
+            # Expired/suspended tenants keep dashboard/upgrade access but
+            # lose API access until they upgrade (webhook reactivates).
+            if tenant['status'] in ('expired', 'suspended') and request.path.startswith("/api/"):
+                return jsonify({"error": f"Account {tenant['status']}"}), 403
         else:
             # No tenant - show signup/landing
             g.tenant = None
@@ -954,6 +992,10 @@ def create_multi_tenant_app() -> Flask:
         def wrapped(*args, **kwargs):
             if not g.tenant:
                 return redirect(url_for("signup"))
+            # Upgrade flow stays reachable for expired/suspended tenants so
+            # they can pay to reactivate (also used after Stripe checkout).
+            if request.path.startswith("/upgrade"):
+                return f(*args, **kwargs)
             if g.tenant['status'] in ['expired', 'suspended']:
                 return f"""
                 <h2>Account {g.tenant['status'].title()}</h2>
@@ -1062,11 +1104,66 @@ def create_multi_tenant_app() -> Flask:
     @require_tenant
     def settings():
         tenant = g.tenant
+        session.setdefault('csrf_token', secrets.token_urlsafe(32))
+        notice = ""
+        if request.args.get("rotated"):
+            notice = "<p>API key rotated. Your old key no longer works; copy the new key from the dashboard.</p>"
+        elif request.args.get("changed"):
+            notice = "<p>Password changed.</p>"
+        elif request.args.get("error"):
+            notice = f"<p>{html.escape(request.args['error'])}</p>"
         return f"""
         <h2>Settings for {tenant['subdomain']}</h2>
         <p>Plan: {tenant['plan']} | Status: {tenant['status']}</p>
         <p><a href="/upgrade">Upgrade Plan</a> | <a href="/dashboard">← Dashboard</a></p>
+        {notice}
+        <h3>API Key</h3>
+        <p>Rotating invalidates your current key immediately.</p>
+        <form method="POST" action="/settings/rotate-api-key">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <button type="submit">Rotate API Key</button>
+        </form>
+        <h3>Change Password</h3>
+        <form method="POST" action="/settings/change-password">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <p><input name="current_password" type="password" placeholder="Current password" required autocomplete="current-password"></p>
+            <p><input name="new_password" type="password" placeholder="New password (min 8 characters)" required minlength="8" autocomplete="new-password"></p>
+            <button type="submit">Change Password</button>
+        </form>
         """
+
+    @app.route("/settings/rotate-api-key", methods=["POST"])
+    @require_tenant
+    def rotate_api_key():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        new_key = f"ds_{g.tenant_id}_{secrets.token_hex(12)}"
+        conn = sqlite3.connect(MASTER_DB)
+        conn.execute("UPDATE tenants SET api_key = ? WHERE id = ?", (new_key, g.tenant_id))
+        conn.commit()
+        conn.close()
+        return redirect(url_for("settings", rotated="1"))
+
+    @app.route("/settings/change-password", methods=["POST"])
+    @require_tenant
+    def change_password():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        current = request.form.get("current_password", "")
+        new_password = request.form.get("new_password", "")
+        stored = g.tenant.get('password_hash') or ""
+        if not _verify_password(current, stored):
+            return redirect(url_for("settings", error="Current password is incorrect."))
+        if len(new_password) < 8:
+            return redirect(url_for("settings", error="New password must be at least 8 characters."))
+        conn = sqlite3.connect(MASTER_DB)
+        conn.execute(
+            "UPDATE tenants SET password_hash = ? WHERE id = ?",
+            (_hash_password(new_password), g.tenant_id),
+        )
+        conn.commit()
+        conn.close()
+        return redirect(url_for("settings", changed="1"))
     
     @app.route("/upgrade", methods=["GET", "POST"])
     @require_tenant

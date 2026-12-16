@@ -382,6 +382,108 @@ def test_send_email_uses_resend_api_when_configured(mt_env, monkeypatch):
     assert "docswallow.com" in captured["json"]["from"]
 
 
+# --- expiry enforcement / quota / settings --------------------------------
+
+
+def _set_tenant_field(mt, email, field, value):
+    conn = sqlite3.connect(mt.MASTER_DB)
+    conn.execute(f"UPDATE tenants SET {field} = ? WHERE email = ?", (value, email))
+    conn.commit()
+    conn.close()
+
+
+def test_expired_tenant_api_blocked_but_upgrade_reachable(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    key = _api_key(client)
+
+    mt.set_tenant_status(mt.get_tenant_by_email("owner@example.com")["id"], "expired")
+
+    anon = app.test_client()
+    resp = anon.get("/api/documents", headers={"X-API-Key": key})
+    assert resp.status_code == 403
+
+    # Login still works, dashboard blocked, upgrade reachable to reactivate.
+    resp = anon.post(
+        "/login", data={"email": "owner@example.com", "password": "test-password-123"}
+    )
+    assert resp.status_code == 302
+    assert anon.get("/dashboard").status_code == 403
+    upgrade = anon.get("/upgrade")
+    assert upgrade.status_code == 200
+    assert "Upgrade Plan" in upgrade.get_data(as_text=True)
+
+
+def test_storage_quota_blocks_upload(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    key = _api_key(client)
+    tid = key.split("_")[1]
+    _set_tenant_field(mt, "owner@example.com", "storage_limit_mb", 0)
+
+    resp = client.post(
+        "/api/documents",
+        data={
+            "file": (io.BytesIO(b"over quota\n"), "big.txt"),
+            "collection_id": f"default-{tid}",
+        },
+        headers={"X-API-Key": key},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 400
+    assert "quota" in resp.get_json()["error"].lower()
+
+
+def test_settings_rotate_key_and_change_password(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    old_key = _api_key(client)
+
+    settings_html = client.get("/settings").get_data(as_text=True)
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', settings_html).group(1)
+
+    # Rotate without CSRF fails.
+    assert client.post("/settings/rotate-api-key").status_code == 400
+
+    resp = client.post("/settings/rotate-api-key", data={"csrf_token": csrf})
+    assert resp.status_code == 302
+    new_key = mt.get_tenant_by_email("owner@example.com")["api_key"]
+    assert new_key != old_key
+    anon_key_check = app.test_client()
+    assert anon_key_check.get("/api/documents", headers={"X-API-Key": old_key}).status_code != 200
+    assert anon_key_check.get("/api/documents", headers={"X-API-Key": new_key}).status_code == 200
+
+    # Wrong current password does not change anything.
+    resp = client.post(
+        "/settings/change-password",
+        data={"csrf_token": csrf, "current_password": "nope-nope", "new_password": "BrandNewPw-1"},
+        follow_redirects=True,
+    )
+    assert "Current password is incorrect" in resp.get_data(as_text=True)
+
+    resp = client.post(
+        "/settings/change-password",
+        data={"csrf_token": csrf, "current_password": "test-password-123", "new_password": "BrandNewPw-1"},
+    )
+    assert resp.status_code == 302
+    anon = app.test_client()
+    assert anon.post(
+        "/login", data={"email": "owner@example.com", "password": "test-password-123"}
+    ).status_code == 401
+    assert anon.post(
+        "/login", data={"email": "owner@example.com", "password": "BrandNewPw-1"}
+    ).status_code == 302
+
+
+def test_session_cookie_flags(mt_env, monkeypatch):
+    mt, app = mt_env
+    assert app.config["SESSION_COOKIE_HTTPONLY"] is True
+    assert app.config["SESSION_COOKIE_SAMESITE"] == "Lax"
+
+
 # --- pricing / stripe plan metadata ---------------------------------------
 
 
