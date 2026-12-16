@@ -41,9 +41,10 @@ except ImportError:
 # ============================================================
 # CONFIG
 # ============================================================
-BASE_DIR = Path("/home/docswallow")
-TENANTS_DIR = BASE_DIR / "tenants"
-TENANTS_DIR.mkdir(exist_ok=True)
+# Base directory - use env var or default to /data for Railway, /home/docswallow for local dev
+BASE_DIR = Path(os.environ.get("DOCSWALLOW_BASE_DIR", "/data" if os.path.exists("/data") else "/home/docswallow"))
+TENANTS_DIR = Path(os.environ.get("DOCSWALLOW_TENANTS_ROOT", str(BASE_DIR / "tenants")))
+TENANTS_DIR.mkdir(parents=True, exist_ok=True)
 
 TRIAL_DAYS = 14
 INACTIVE_DAYS = 7  # Delete if no login for this many days after trial
@@ -70,7 +71,8 @@ EMAIL_VERIFY_REQUIRED = os.environ.get("EMAIL_VERIFY_REQUIRED", "false").lower()
 # ============================================================
 # TENANT MODEL (stored in master DB)
 # ============================================================
-MASTER_DB = BASE_DIR / "master.db"
+MASTER_DB = Path(os.environ.get("DOCSWALLOW_MASTER_DB", str(BASE_DIR / "master.db")))
+MASTER_DB.parent.mkdir(parents=True, exist_ok=True)
 
 def init_master_db():
     """Initialize master tenant registry"""
