@@ -615,6 +615,95 @@ def test_member_cannot_change_email_and_seat_conflict(mt_env):
     assert mt.get_tenant_by_email("boss@example.com")["pending_email"] is None
 
 
+def test_webhook_subscription_syncs_plan(mt_env, monkeypatch):
+    pytest.importorskip("stripe")
+    mt, app = mt_env
+    monkeypatch.setattr(mt, "STRIPE_PRICE_PRO", "price_pro_test")
+    monkeypatch.setattr(mt, "STRIPE_PRICE_TEAM", "price_team_test")
+    _insert_tenant(mt, "billable", status="active", plan="pro", stripe_customer_id="cus_test123")
+    client = app.test_client()
+
+    def post_sub(status, price_id):
+        payload = {
+            "id": "evt_test",
+            "type": "customer.subscription.updated",
+            "data": {"object": {
+                "customer": "cus_test123",
+                "metadata": {},
+                "status": status,
+                "items": {"data": [{"price": {"id": price_id}}]},
+            }},
+        }
+        raw, header = _signed_payload(payload)
+        return client.post(
+            "/stripe/webhook", data=raw, content_type="application/json",
+            headers={"Stripe-Signature": header},
+        )
+
+    assert post_sub("active", "price_team_test").status_code == 200
+    tenant = mt.get_tenant("billable")
+    assert tenant["plan"] == "team"
+    assert tenant["storage_limit_mb"] == 25000
+    assert tenant["status"] == "active"
+
+    assert post_sub("past_due", "price_pro_test").status_code == 200
+    tenant = mt.get_tenant("billable")
+    assert tenant["plan"] == "pro"
+    assert tenant["storage_limit_mb"] == 5000
+    assert tenant["status"] == "suspended"
+
+    # Unknown price IDs leave the tenant untouched.
+    assert post_sub("active", "price_unknown_xyz").status_code == 200
+    assert mt.get_tenant("billable")["plan"] == "pro"
+
+
+def test_owner_data_export_zip(mt_env):
+    import zipfile
+
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+    key = _api_key(client)
+    tid = key.split("_")[1]
+    resp = client.post(
+        "/api/documents",
+        data={
+            "file": (io.BytesIO(b"Exportable platypus text.\n"), "animals.txt"),
+            "collection_id": f"default-{tid}",
+        },
+        headers={"X-API-Key": key},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 201
+
+    csrf = _settings_csrf(client)
+    resp = client.post("/settings/export-data", data={"csrf_token": csrf})
+    assert resp.status_code == 200
+    assert resp.mimetype == "application/zip"
+    data = resp.get_data()
+    assert data[:2] == b"PK"
+
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    names = zf.namelist()
+    assert "manifest.json" in names
+    assert any(n.endswith(".db") for n in names)
+    assert any(n.startswith("originals/") for n in names)
+    manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["documents"] and manifest["documents"][0]["title"]
+
+    # CSRF is required.
+    resp = client.post("/settings/export-data", data={})
+    assert resp.status_code == 400
+
+
+def test_member_cannot_export_data(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+    csrf = _settings_csrf(member)
+    resp = member.post("/settings/export-data", data={"csrf_token": csrf})
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+
+
 # --- password login --------------------------------------------------------
 
 

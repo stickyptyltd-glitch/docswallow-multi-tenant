@@ -25,7 +25,7 @@ from pathlib import Path
 from functools import wraps
 from typing import Optional
 
-from flask import Flask, request, jsonify, g, session, redirect, url_for
+from flask import Flask, request, jsonify, g, session, redirect, url_for, send_file
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
@@ -1564,6 +1564,14 @@ Sitemap: https://docswallow.com/sitemap.xml
             <button type="submit">Delete Account</button>
         </form>
         """ if owner else ""
+        export_block = f"""
+        <h3>Download Your Data</h3>
+        <p>Exports all your original document files, the workspace database, and a manifest as a ZIP archive.</p>
+        <form method="POST" action="/settings/export-data">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <button type="submit">Download ZIP</button>
+        </form>
+        """ if owner else ""
         email_change_block = f"""
         <h3>Change Email</h3>
         <p>We will send a confirmation link to the new address. Your current email stays active until you confirm.</p>
@@ -1591,6 +1599,7 @@ Sitemap: https://docswallow.com/sitemap.xml
             <button type="submit">Change Password</button>
         </form>
         {billing_form}
+        {export_block}
         {email_change_block}
         {delete_block}
         """
@@ -1744,6 +1753,62 @@ Sitemap: https://docswallow.com/sitemap.xml
         <h2>Email Updated</h2>
         <p>Your account email is now <strong>{}</strong>. You can <a href="/login">sign in</a> with it.</p>
         """.format(html.escape(new_email))
+
+    @app.route("/settings/export-data", methods=["POST"])
+    @require_tenant
+    def export_data():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("settings", error="Only the workspace owner can export workspace data."))
+        import io as _io
+        import zipfile
+
+        tenant_dir = TENANTS_DIR / g.tenant_id
+        docs = []
+        try:
+            with Session(g.tenant_db) as sess:
+                rows = sess.execute(
+                    text("SELECT id, title FROM docswallow_documents")
+                ).fetchall()
+                docs = [{"id": r[0], "title": r[1]} for r in rows]
+        except Exception:
+            docs = []
+        manifest = {
+            "tenant_id": g.tenant_id,
+            "subdomain": g.tenant['subdomain'],
+            "plan": g.tenant['plan'],
+            "exported_at": datetime.utcnow().isoformat(),
+            "documents": docs,
+        }
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+            originals = tenant_dir / "originals"
+            if originals.exists():
+                for p in originals.rglob("*"):
+                    if p.is_file():
+                        zf.write(p, f"originals/{p.relative_to(originals)}")
+            db_path = tenant_dir / f"{g.tenant_id}.db"
+            if db_path.exists():
+                fd, tmp_name = tempfile.mkstemp(suffix=".db")
+                os.close(fd)
+                try:
+                    src = sqlite3.connect(str(db_path))
+                    dst = sqlite3.connect(tmp_name)
+                    src.backup(dst)
+                    dst.close()
+                    src.close()
+                    zf.write(tmp_name, f"{g.tenant_id}.db")
+                finally:
+                    os.unlink(tmp_name)
+        buf.seek(0)
+        return send_file(
+            buf,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name=f"docswallow-export-{g.tenant['subdomain']}.zip",
+        )
 
     @app.route("/team")
     @require_tenant
@@ -2038,6 +2103,40 @@ Sitemap: https://docswallow.com/sitemap.xml
                 conn.execute("UPDATE tenants SET plan = 'free', status = 'trial', storage_limit_mb = 500 WHERE id = ?", (tenant_id,))
                 conn.commit()
                 conn.close()
+
+        elif event['type'] in ('customer.subscription.created', 'customer.subscription.updated'):
+            # Sync plan changes made outside checkout (e.g. in the billing
+            # portal) back to the tenant record.
+            tenant_id = _tenant_id_from_stripe_object(event['data']['object'])
+            if tenant_id:
+                sub = event['data']['object']
+                price_id = None
+                items = _stripe_obj_get(sub, 'items') or {}
+                items_data = _stripe_obj_get(items, 'data') or []
+                if items_data:
+                    price_id = _stripe_obj_get(_stripe_obj_get(items_data[0], 'price') or {}, 'id')
+                plan_map = {STRIPE_PRICE_FREE: 'free', STRIPE_PRICE_PRO: 'pro', STRIPE_PRICE_TEAM: 'team'}
+                new_plan = plan_map.get(price_id) if price_id else None
+                if new_plan:
+                    sub_status = _stripe_obj_get(sub, 'status')
+                    conn = sqlite3.connect(MASTER_DB)
+                    if sub_status in ('active', 'trialing'):
+                        conn.execute(
+                            "UPDATE tenants SET plan = ?, status = 'active', storage_limit_mb = ? WHERE id = ?",
+                            (new_plan, PLAN_STORAGE_MB.get(new_plan, 5000), tenant_id),
+                        )
+                    elif sub_status in ('past_due', 'unpaid', 'incomplete'):
+                        conn.execute(
+                            "UPDATE tenants SET plan = ?, status = 'suspended', storage_limit_mb = ? WHERE id = ?",
+                            (new_plan, PLAN_STORAGE_MB.get(new_plan, 5000), tenant_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE tenants SET plan = ?, storage_limit_mb = ? WHERE id = ?",
+                            (new_plan, PLAN_STORAGE_MB.get(new_plan, 5000), tenant_id),
+                        )
+                    conn.commit()
+                    conn.close()
 
         elif event['type'] == 'invoice.payment_failed':
             tenant_id = _tenant_id_from_stripe_object(event['data']['object'])
