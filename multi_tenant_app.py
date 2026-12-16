@@ -333,6 +333,33 @@ def get_tenant_storage(tenant_id: str) -> Path:
     """Get tenant's storage directory"""
     return TENANTS_DIR / tenant_id / "originals"
 
+def _tenant_build_service():
+    """Build a DocSwallowService bound to the current tenant's DB and storage.
+
+    Patched into docswallow.api_blueprint.build_service so the full document
+    API operates tenant-scoped. Relies on g.tenant_id / g.tenant_db set by
+    resolve_tenant(). Tenancy isolation comes from the per-tenant SQLite DB
+    and storage root, not from actor checks (service RBAC is a placeholder).
+    """
+    from docswallow.config import DocSwallowConfig
+    from docswallow.service import DocSwallowService
+    from sqlalchemy.orm import Session as SASession
+
+    tenant_id = g.tenant_id
+    tenant_dir = TENANTS_DIR / tenant_id
+    config = DocSwallowConfig(
+        storage_root=str(tenant_dir),
+        max_upload_bytes=int(os.environ.get("DOCSWALLOW_MAX_UPLOAD_BYTES", "10485760")),
+        allowed_mime_types=frozenset({"text/plain", "text/markdown", "application/pdf"}),
+        allowed_extensions=frozenset({"txt", "md", "pdf"}),
+        database_url=f"sqlite:///{tenant_dir / f'{tenant_id}.db'}",
+        scan_uploads=os.environ.get("DOCSWALLOW_SCAN_UPLOADS", "0") in ("1", "true"),
+        default_retention_days=int(os.environ.get("DOCSWALLOW_DEFAULT_RETENTION_DAYS", "90")),
+    )
+    sess = SASession(g.tenant_db)
+    g.docswallow_session = sess
+    return DocSwallowService(config, sess)
+
 # ============================================================
 # TRIAL / CLEANUP JOBS
 # ============================================================
@@ -430,6 +457,21 @@ def create_multi_tenant_app() -> Flask:
             g.tenant_id = tenant['id']
             g.tenant_db = get_tenant_db(tenant['id'])
             g.tenant_storage = get_tenant_storage(tenant['id'])
+
+            # Populate session for the docswallow_api blueprint's permission
+            # and CSRF checks. Only for /api/ paths; tenancy is enforced by
+            # the per-tenant DB/storage in _tenant_build_service().
+            if request.path.startswith("/api/"):
+                session["user"] = tenant["email"]
+                session["permissions"] = ["docswallow:read", "docswallow:write"]
+                if "csrf_token" not in session:
+                    session["csrf_token"] = secrets.token_urlsafe(32)
+                if api_key:
+                    api_tenant = get_tenant_by_api_key(api_key)
+                    if api_tenant and api_tenant['id'] == tenant['id']:
+                        # API key is a CSRF-immune credential (not ambient
+                        # browser auth); satisfy the blueprint CSRF check.
+                        request.environ["HTTP_X_CSRF_TOKEN"] = session["csrf_token"]
             
             # Check trial status
             if tenant['status'] == 'trial':
@@ -761,12 +803,9 @@ def create_multi_tenant_app() -> Flask:
     def health():
         return jsonify({"status": "ok", "tenant": g.tenant['id'] if g.tenant else None})
     
-    @app.route("/api/documents")
-    @require_tenant
-    def api_documents():
-        with Session(g.tenant_db) as sess:
-            docs = sess.execute(text("SELECT * FROM docswallow_documents")).fetchall()
-            return jsonify({"documents": [dict(d) for d in docs]})
+    # /api/documents (list/upload/detail/review/delete), /api/collections,
+    # /api/passages, export, etc. come from the docswallow_api blueprint
+    # registered below, tenant-scoped via _tenant_build_service().
     
     # Admin routes (for you)
     @app.route("/admin/tenants")
@@ -788,6 +827,18 @@ def create_multi_tenant_app() -> Flask:
         cleanup_job()
         return "Cleanup done"
     
+    # Mount the full DocSwallow document API (/api/documents, /api/collections,
+    # /api/passages, export, ...), tenant-scoped via the patched build_service.
+    from docswallow import api_blueprint as _api_bp_mod
+    _api_bp_mod.build_service = _tenant_build_service
+    _api_bp_mod.register_blueprint(app)
+
+    @app.teardown_appcontext
+    def _close_docswallow_session(exc=None):
+        sess = g.pop("docswallow_session", None)
+        if sess is not None:
+            sess.close()
+
     # Start APScheduler for daily cleanup
     if APSCHEDULER_AVAILABLE:
         scheduler = BackgroundScheduler(daemon=True)
