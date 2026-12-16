@@ -81,6 +81,10 @@ RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 MASTER_DB = Path(os.environ.get("DOCSWALLOW_MASTER_DB", str(BASE_DIR / "master.db")))
 MASTER_DB.parent.mkdir(parents=True, exist_ok=True)
 
+PLAN_SEATS = {"free": 1, "pro": 1, "team": 5}
+PLAN_STORAGE_MB = {"free": 500, "pro": 5000, "team": 25000}
+
+
 def init_master_db():
     """Initialize master tenant registry"""
     conn = sqlite3.connect(MASTER_DB)
@@ -121,6 +125,27 @@ def init_master_db():
     """)
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_tenants_status ON tenants(status)
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tenant_seats (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT,
+            role TEXT DEFAULT 'member',
+            status TEXT DEFAULT 'invited',
+            invite_token TEXT,
+            invite_expires_at TIMESTAMP,
+            reset_token TEXT,
+            reset_token_expires_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_seats_tenant ON tenant_seats(tenant_id)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_seats_email ON tenant_seats(email)
     """)
     conn.commit()
     conn.close()
@@ -224,6 +249,25 @@ def send_password_reset_email(email: str, token: str, base_url: str) -> bool:
             <hr style="margin: 24px 0; border-color: #dce5e9;">
             <p style="font-size: 12px; color: #3e5766;">DocSwallow</p>
         </div>
+    </body>
+    </html>
+    """
+    return send_email(email, subject, body)
+
+def send_team_invite_email(email: str, token: str, base_url: str, workspace: str) -> bool:
+    """Send team invitation link (valid 7 days)"""
+    accept_url = f"{base_url}/team/accept?token={token}"
+    subject = "You've been invited to a DocSwallow workspace"
+    body = f"""
+    <html>
+    <head><title>Team Invitation</title></head>
+    <body>
+        <h2>You're invited</h2>
+        <p>You've been invited to join the DocSwallow workspace
+        <strong>{html.escape(workspace)}</strong> as a team member.</p>
+        <p><a href="{accept_url}">Accept invitation and set your password</a></p>
+        <p>This link expires in 7 days. If you didn't expect this invitation,
+        you can ignore this email.</p>
     </body>
     </html>
     """
@@ -341,7 +385,7 @@ def create_tenant(email: str, subdomain: str = None, plan: str = "free", base_ur
         INSERT INTO tenants (id, email, subdomain, status, plan, trial_ends_at, api_key, storage_limit_mb, email_verified, verify_token, stripe_customer_id, password_hash)
         VALUES (?, ?, ?, 'trial', ?, ?, ?, ?, ?, ?, ?, ?)
     """, (tenant_id, email, subdomain, plan, trial_ends.isoformat(), api_key,
-          500 if plan == "free" else 5000, email_verified, verify_token, stripe_customer_id, password_hash))
+          PLAN_STORAGE_MB.get(plan, 5000), email_verified, verify_token, stripe_customer_id, password_hash))
     conn.commit()
     conn.close()
     
@@ -359,7 +403,7 @@ def create_tenant(email: str, subdomain: str = None, plan: str = "free", base_ur
         "api_key": api_key,
         "login_url": f"https://{subdomain}.docswallow.com/login",
         "api_base": f"https://{subdomain}.docswallow.com/api",
-        "storage_limit_mb": 500 if plan == "free" else 5000,
+        "storage_limit_mb": PLAN_STORAGE_MB.get(plan, 5000),
         "email_verified": email_verified,
         "stripe_customer_id": stripe_customer_id
     }
@@ -392,6 +436,57 @@ def get_tenant_by_api_key(api_key: str) -> Optional[dict]:
     conn.close()
     return dict(row) if row else None
 
+def plan_seat_limit(plan) -> int:
+    return PLAN_SEATS.get(plan or "free", 1)
+
+def get_seat_by_email(email: str) -> Optional[dict]:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenant_seats WHERE email = ?", (email.lower(),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def get_seat_by_id(seat_id: str) -> Optional[dict]:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenant_seats WHERE id = ?", (seat_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def list_seats(tenant_id: str) -> list:
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT * FROM tenant_seats WHERE tenant_id = ? ORDER BY created_at", (tenant_id,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def seat_count(tenant_id: str) -> int:
+    conn = sqlite3.connect(MASTER_DB)
+    count = conn.execute(
+        "SELECT COUNT(*) FROM tenant_seats WHERE tenant_id = ?", (tenant_id,)
+    ).fetchone()[0]
+    conn.close()
+    return count
+
+def get_seat_by_invite_token(token: str) -> Optional[dict]:
+    if not token:
+        return None
+    conn = sqlite3.connect(MASTER_DB)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM tenant_seats WHERE invite_token = ?", (token,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    seat = dict(row)
+    if seat['status'] != 'invited':
+        return None
+    expires = seat.get('invite_expires_at')
+    if not expires or datetime.utcnow() > datetime.fromisoformat(expires):
+        return None
+    return seat
+
 def update_tenant_login(tenant_id: str):
     conn = sqlite3.connect(MASTER_DB)
     conn.execute("UPDATE tenants SET last_login_at = ? WHERE id = ?", 
@@ -421,6 +516,7 @@ def delete_tenant(tenant_id: str, force: bool = False):
     
     # Remove from master DB
     conn = sqlite3.connect(MASTER_DB)
+    conn.execute("DELETE FROM tenant_seats WHERE tenant_id = ?", (tenant_id,))
     conn.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
     conn.commit()
     conn.close()
@@ -575,6 +671,11 @@ def _csrf_ok() -> bool:
     expected = session.get("csrf_token", "")
     return bool(token and expected and secrets.compare_digest(token, expected))
 
+def _is_owner_session() -> bool:
+    """True when the signed-in session belongs to the workspace owner
+    (as opposed to an invited team member seat)."""
+    return not session.get('seat_id')
+
 def _require_admin():
     """Gate platform admin routes behind DOCSWALLOW_ADMIN_TOKEN.
 
@@ -707,16 +808,42 @@ def create_multi_tenant_app() -> Flask:
         elif not tenant and subdomain and subdomain not in ["www", "api", "admin", "docs"]:
             tenant = get_tenant_by_subdomain(subdomain)
         
+        g.seat_id = None
+        g.is_owner = False
+        g.authenticated = False
+        g.session_authenticated = False
         if tenant:
             g.tenant = tenant
             g.tenant_id = tenant['id']
             g.tenant_db = get_tenant_db(tenant['id'])
             g.tenant_storage = get_tenant_storage(tenant['id'])
 
+            # Authentication: host/subdomain resolution only *identifies* the
+            # workspace; it never authenticates the caller. Browser routes
+            # require a session bound to this tenant (owner, or an active
+            # team seat); /api/ routes may instead present the tenant API key.
+            if api_key and tenant.get('api_key') and secrets.compare_digest(api_key, tenant['api_key']):
+                g.authenticated = True
+            if session.get('tenant_id') == tenant['id']:
+                if session.get('seat_id'):
+                    seat = get_seat_by_id(session['seat_id'])
+                    if seat and seat['tenant_id'] == tenant['id'] and seat['status'] == 'active':
+                        g.seat_id = seat['id']
+                        g.authenticated = True
+                        g.session_authenticated = True
+                    else:
+                        # Removed/expired seat: drop the stale tenancy session.
+                        session.pop('seat_id', None)
+                        session.pop('tenant_id', None)
+                else:
+                    g.authenticated = True
+                    g.session_authenticated = True
+            g.is_owner = bool(g.session_authenticated and not g.seat_id)
+
             # Populate session for the docswallow_api blueprint's permission
             # and CSRF checks. Only for /api/ paths; tenancy is enforced by
             # the per-tenant DB/storage in _tenant_build_service().
-            if request.path.startswith("/api/"):
+            if request.path.startswith("/api/") and g.authenticated:
                 session["user"] = tenant["email"]
                 session["permissions"] = ["docswallow:read", "docswallow:write"]
                 if "csrf_token" not in session:
@@ -773,7 +900,7 @@ Sitemap: https://docswallow.com/sitemap.xml
 
     @app.route("/")
     def landing():
-        if g.tenant:
+        if g.tenant and g.session_authenticated:
             return redirect(url_for("dashboard"))
         return """
         <!doctype html>
@@ -867,7 +994,7 @@ Sitemap: https://docswallow.com/sitemap.xml
             <h2>Team</h2>
             <p>$39/mo</p>
             <ul>
-                <li>5 seats, 5 GB per seat</li>
+                <li>5 seats, 25 GB shared storage</li>
                 <li>Shared collections</li>
                 <li>Admin controls</li>
                 <li>Everything in Pro</li>
@@ -897,6 +1024,8 @@ Sitemap: https://docswallow.com/sitemap.xml
             existing = conn.execute("SELECT id FROM tenants WHERE email = ?", (email,)).fetchone()
             conn.close()
             if existing:
+                return "Email already registered", 400
+            if get_seat_by_email(email):
                 return "Email already registered", 400
             
             # Validate subdomain
@@ -984,6 +1113,7 @@ Sitemap: https://docswallow.com/sitemap.xml
                 return "Too many attempts. Please try again in a minute.", 429
             email = request.form.get("email", "").strip().lower()
             tenant = get_tenant_by_email(email) if email else None
+            seat = get_seat_by_email(email) if (email and not tenant) else None
             if tenant:
                 token = secrets.token_urlsafe(32)
                 expires = (datetime.utcnow() + timedelta(hours=1)).isoformat()
@@ -991,6 +1121,18 @@ Sitemap: https://docswallow.com/sitemap.xml
                 conn.execute(
                     "UPDATE tenants SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?",
                     (token, expires, tenant['id']),
+                )
+                conn.commit()
+                conn.close()
+                base_url = request.url_root.rstrip('/')
+                send_password_reset_email(email, token, base_url)
+            elif seat and seat['status'] == 'active':
+                token = secrets.token_urlsafe(32)
+                expires = (datetime.utcnow() + timedelta(hours=1)).isoformat()
+                conn = sqlite3.connect(MASTER_DB)
+                conn.execute(
+                    "UPDATE tenant_seats SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?",
+                    (token, expires, seat['id']),
                 )
                 conn.commit()
                 conn.close()
@@ -1017,16 +1159,24 @@ Sitemap: https://docswallow.com/sitemap.xml
         if not token:
             return "Invalid reset link", 400
         tenant = None
+        seat = None
         conn = sqlite3.connect(MASTER_DB)
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM tenants WHERE reset_token = ?", (token,)).fetchone()
-        conn.close()
         if row:
-            tenant = dict(row)
-            expires_at = tenant.get('reset_token_expires_at')
-            if not expires_at or datetime.utcnow() > datetime.fromisoformat(expires_at):
-                tenant = None
+            cand = dict(row)
+            exp = cand.get('reset_token_expires_at')
+            if exp and datetime.utcnow() <= datetime.fromisoformat(exp):
+                tenant = cand
         if tenant is None:
+            srow = conn.execute("SELECT * FROM tenant_seats WHERE reset_token = ?", (token,)).fetchone()
+            if srow:
+                cand = dict(srow)
+                exp = cand.get('reset_token_expires_at')
+                if exp and datetime.utcnow() <= datetime.fromisoformat(exp):
+                    seat = cand
+        conn.close()
+        if tenant is None and seat is None:
             return "Invalid or expired reset link. Please request a new one.", 400
 
         if request.method == "POST":
@@ -1049,10 +1199,16 @@ Sitemap: https://docswallow.com/sitemap.xml
                 </form>
                 """, 400
             conn = sqlite3.connect(MASTER_DB)
-            conn.execute(
-                "UPDATE tenants SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL, email_verified = 1 WHERE id = ?",
-                (_hash_password(password), tenant['id']),
-            )
+            if seat:
+                conn.execute(
+                    "UPDATE tenant_seats SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL WHERE id = ?",
+                    (_hash_password(password), seat['id']),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tenants SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL, email_verified = 1 WHERE id = ?",
+                    (_hash_password(password), tenant['id']),
+                )
             conn.commit()
             conn.close()
             return """
@@ -1082,11 +1238,24 @@ Sitemap: https://docswallow.com/sitemap.xml
             tenant = get_tenant_by_email(email) if email else None
             if tenant is None and g.tenant and email and g.tenant['email'] == email:
                 tenant = g.tenant
+            seat = None
+            if tenant is None and email:
+                candidate = get_seat_by_email(email)
+                if candidate and candidate['status'] == 'active':
+                    owner_tenant = get_tenant(candidate['tenant_id'])
+                    if owner_tenant:
+                        seat = candidate
+                        tenant = owner_tenant
             if tenant is None and not email and g.tenant:
                 tenant = g.tenant
 
-            stored_hash = tenant.get('password_hash') if tenant else None
-            if not tenant or not stored_hash or not _verify_password(password, stored_hash):
+            if seat:
+                stored_hash = seat.get('password_hash') or ""
+                credentials_ok = bool(stored_hash and _verify_password(password, stored_hash))
+            else:
+                stored_hash = tenant.get('password_hash') if tenant else None
+                credentials_ok = bool(tenant and stored_hash and _verify_password(password, stored_hash))
+            if not credentials_ok:
                 return """
                 <h2>Sign In</h2>
                 <p>Invalid email or password.</p>
@@ -1099,7 +1268,7 @@ Sitemap: https://docswallow.com/sitemap.xml
 
             # Check email verification (after credentials, to avoid leaking
             # account state to unauthenticated callers)
-            if EMAIL_VERIFY_REQUIRED and not tenant.get('email_verified'):
+            if EMAIL_VERIFY_REQUIRED and not seat and not tenant.get('email_verified'):
                 return """
                 <h2>Email Not Verified</h2>
                 <p>Please check your email and click the verification link before signing in.</p>
@@ -1109,6 +1278,8 @@ Sitemap: https://docswallow.com/sitemap.xml
             session.clear()
             session['tenant_id'] = tenant['id']
             session['user'] = tenant['email']
+            if seat:
+                session['seat_id'] = seat['id']
             session['csrf_token'] = secrets.token_urlsafe(32)
             session.permanent = True
             update_tenant_login(tenant['id'])
@@ -1139,6 +1310,8 @@ Sitemap: https://docswallow.com/sitemap.xml
         def wrapped(*args, **kwargs):
             if not g.tenant:
                 return redirect(url_for("signup"))
+            if not g.session_authenticated:
+                return redirect(url_for("login"))
             # Upgrade/billing/account-deletion stay reachable for
             # expired/suspended tenants so they can pay to reactivate,
             # manage their subscription, or delete their account.
@@ -1197,7 +1370,7 @@ Sitemap: https://docswallow.com/sitemap.xml
         <p>Plan: {tenant['plan']} | Status: {tenant['status']}
            {'| Trial: ' + str(days_left) + ' days left' if days_left else ''}</p>
         <p>Documents: {doc_count} | Collections: {coll_count} | Storage: {storage_mb:.1f} MB / {tenant['storage_limit_mb']} MB</p>
-        <p><a href="/api/documents">API Docs</a> | <a href="/search">Search</a> | <a href="/settings">Settings</a> | <a href="/logout">Logout</a></p>
+        <p><a href="/api/documents">API Docs</a> | <a href="/search">Search</a> | <a href="/team">Team</a> | <a href="/settings">Settings</a> | <a href="/logout">Logout</a></p>
         <hr>
         {notice}
         <h3>Upload Document</h3>
@@ -1306,8 +1479,9 @@ Sitemap: https://docswallow.com/sitemap.xml
             notice = "<p>Password changed.</p>"
         elif request.args.get("error"):
             notice = f"<p>{html.escape(request.args['error'])}</p>"
+        owner = _is_owner_session()
         billing_form = ""
-        if tenant.get('stripe_customer_id'):
+        if owner and tenant.get('stripe_customer_id'):
             billing_form = f"""
             <h3>Billing</h3>
             <p>Manage your subscription, payment method, and invoices in the Stripe billing portal.</p>
@@ -1316,17 +1490,32 @@ Sitemap: https://docswallow.com/sitemap.xml
                 <button type="submit">Manage Billing</button>
             </form>
             """
-        return f"""
-        <h2>Settings for {tenant['subdomain']}</h2>
-        <p>Plan: {tenant['plan']} | Status: {tenant['status']}</p>
-        <p><a href="/upgrade">Upgrade Plan</a> | <a href="/dashboard">← Dashboard</a></p>
-        {notice}
+        rotate_block = f"""
         <h3>API Key</h3>
         <p>Rotating invalidates your current key immediately.</p>
         <form method="POST" action="/settings/rotate-api-key">
             <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
             <button type="submit">Rotate API Key</button>
         </form>
+        """ if owner else "<p>API-key rotation is restricted to the workspace owner.</p>"
+        delete_block = f"""
+        <h3>Delete Account</h3>
+        <p>This permanently deletes your workspace, all documents, and your API key. This cannot be undone.</p>
+        <form method="POST" action="/settings/delete-account" onsubmit="return confirm('Delete your DocSwallow account and all documents permanently?');">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <p><input name="password" type="password" placeholder="Confirm your password" required autocomplete="current-password"></p>
+            <button type="submit">Delete Account</button>
+        </form>
+        """ if owner else ""
+        member_note = "" if owner else "<p>You are signed in as a team member. Billing, plan changes, API-key rotation, and account deletion are restricted to the workspace owner.</p>"
+        upgrade_link = '<a href="/upgrade">Upgrade Plan</a> | ' if owner else ""
+        return f"""
+        <h2>Settings for {tenant['subdomain']}</h2>
+        <p>Plan: {tenant['plan']} | Status: {tenant['status']}</p>
+        <p>{upgrade_link}<a href="/dashboard">← Dashboard</a> | <a href="/team">Team</a></p>
+        {notice}
+        {member_note}
+        {rotate_block}
         <h3>Change Password</h3>
         <form method="POST" action="/settings/change-password">
             <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
@@ -1335,13 +1524,7 @@ Sitemap: https://docswallow.com/sitemap.xml
             <button type="submit">Change Password</button>
         </form>
         {billing_form}
-        <h3>Delete Account</h3>
-        <p>This permanently deletes your workspace, all documents, and your API key. This cannot be undone.</p>
-        <form method="POST" action="/settings/delete-account" onsubmit="return confirm('Delete your DocSwallow account and all documents permanently?');">
-            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
-            <p><input name="password" type="password" placeholder="Confirm your password" required autocomplete="current-password"></p>
-            <button type="submit">Delete Account</button>
-        </form>
+        {delete_block}
         """
 
     @app.route("/settings/rotate-api-key", methods=["POST"])
@@ -1349,6 +1532,8 @@ Sitemap: https://docswallow.com/sitemap.xml
     def rotate_api_key():
         if not _csrf_ok():
             return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("settings", error="Only the workspace owner can rotate the API key."))
         new_key = f"ds_{g.tenant_id}_{secrets.token_hex(12)}"
         conn = sqlite3.connect(MASTER_DB)
         conn.execute("UPDATE tenants SET api_key = ? WHERE id = ?", (new_key, g.tenant_id))
@@ -1363,6 +1548,22 @@ Sitemap: https://docswallow.com/sitemap.xml
             return "Invalid CSRF token", 400
         current = request.form.get("current_password", "")
         new_password = request.form.get("new_password", "")
+        seat_id = session.get('seat_id')
+        if seat_id:
+            seat = get_seat_by_id(seat_id)
+            stored = (seat.get('password_hash') or "") if seat else ""
+            if not seat or not _verify_password(current, stored):
+                return redirect(url_for("settings", error="Current password is incorrect."))
+            if len(new_password) < 8:
+                return redirect(url_for("settings", error="New password must be at least 8 characters."))
+            conn = sqlite3.connect(MASTER_DB)
+            conn.execute(
+                "UPDATE tenant_seats SET password_hash = ? WHERE id = ?",
+                (_hash_password(new_password), seat_id),
+            )
+            conn.commit()
+            conn.close()
+            return redirect(url_for("settings", changed="1"))
         stored = g.tenant.get('password_hash') or ""
         if not _verify_password(current, stored):
             return redirect(url_for("settings", error="Current password is incorrect."))
@@ -1382,6 +1583,8 @@ Sitemap: https://docswallow.com/sitemap.xml
     def billing_portal():
         if not _csrf_ok():
             return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("settings", error="Only the workspace owner can manage billing."))
         customer_id = g.tenant.get('stripe_customer_id')
         if not (STRIPE_AVAILABLE and STRIPE_SECRET_KEY and customer_id):
             return redirect(url_for("settings", error="No billing account found. Upgrade a plan first."))
@@ -1400,6 +1603,8 @@ Sitemap: https://docswallow.com/sitemap.xml
     def delete_account():
         if not _csrf_ok():
             return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("settings", error="Only the workspace owner can delete the account."))
         password = request.form.get("password", "")
         stored = g.tenant.get('password_hash') or ""
         if not _verify_password(password, stored):
@@ -1415,10 +1620,157 @@ Sitemap: https://docswallow.com/sitemap.xml
         delete_tenant(tenant_id, force=True)
         return redirect(url_for("landing"))
 
+    @app.route("/team")
+    @require_tenant
+    def team():
+        tenant = g.tenant
+        session.setdefault('csrf_token', secrets.token_urlsafe(32))
+        notice = ""
+        if request.args.get("invited"):
+            notice = "<p>Invitation sent.</p>"
+        elif request.args.get("removed"):
+            notice = "<p>Team member removed.</p>"
+        elif request.args.get("error"):
+            notice = f"<p>{html.escape(request.args['error'])}</p>"
+        seats = list_seats(g.tenant_id)
+        used = 1 + len(seats)
+        limit = plan_seat_limit(tenant['plan'])
+        owner = _is_owner_session()
+        rows = ""
+        for s in seats:
+            remove = ""
+            if owner:
+                remove = (
+                    '<form method="POST" action="/team/remove" style="display:inline">'
+                    f'<input type="hidden" name="csrf_token" value="{session["csrf_token"]}">'
+                    f'<input type="hidden" name="seat_id" value="{s["id"]}">'
+                    '<button type="submit">Remove</button></form>'
+                )
+            rows += f"<li>{html.escape(s['email'])} — {html.escape(s['status'])} {remove}</li>"
+        invite_form = ""
+        if owner:
+            invite_form = f"""
+            <h3>Invite Team Member</h3>
+            <form method="POST" action="/team/invite">
+                <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+                <p><input name="email" type="email" placeholder="Email" required></p>
+                <button type="submit">Send Invitation</button>
+            </form>
+            """
+        return f"""
+        <h2>Team</h2>
+        <p>Workspace owner: {html.escape(tenant['email'])}</p>
+        <p>Seats used: {used} / {limit} (the owner counts as one seat)</p>
+        {notice}
+        <ul>{rows or "<li>No team members yet.</li>"}</ul>
+        {invite_form}
+        <p><a href="/dashboard">← Dashboard</a></p>
+        """
+
+    @app.route("/team/invite", methods=["POST"])
+    @require_tenant
+    def team_invite():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("team", error="Only the workspace owner can invite team members."))
+        email = request.form.get("email", "").strip().lower()
+        if not email or "@" not in email:
+            return redirect(url_for("team", error="Enter a valid email address."))
+        if email == g.tenant['email']:
+            return redirect(url_for("team", error="That email is the workspace owner."))
+        if get_seat_by_email(email) or get_tenant_by_email(email):
+            return redirect(url_for("team", error="That email already has an account."))
+        if 1 + seat_count(g.tenant_id) >= plan_seat_limit(g.tenant['plan']):
+            return redirect(url_for("team", error="Seat limit reached for your plan. Upgrade to Team for 5 seats."))
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.utcnow() + timedelta(days=7)).isoformat()
+        conn = sqlite3.connect(MASTER_DB)
+        conn.execute(
+            "INSERT INTO tenant_seats (id, tenant_id, email, role, status, invite_token, invite_expires_at) "
+            "VALUES (?, ?, ?, 'member', 'invited', ?, ?)",
+            (uuid.uuid4().hex, g.tenant_id, email, token, expires),
+        )
+        conn.commit()
+        conn.close()
+        base_url = request.url_root.rstrip('/')
+        send_team_invite_email(email, token, base_url, g.tenant['subdomain'])
+        return redirect(url_for("team", invited="1"))
+
+    @app.route("/team/remove", methods=["POST"])
+    @require_tenant
+    def team_remove():
+        if not _csrf_ok():
+            return "Invalid CSRF token", 400
+        if not _is_owner_session():
+            return redirect(url_for("team", error="Only the workspace owner can remove team members."))
+        seat_id = request.form.get("seat_id", "")
+        conn = sqlite3.connect(MASTER_DB)
+        conn.execute(
+            "DELETE FROM tenant_seats WHERE id = ? AND tenant_id = ?",
+            (seat_id, g.tenant_id),
+        )
+        conn.commit()
+        conn.close()
+        return redirect(url_for("team", removed="1"))
+
+    @app.route("/team/accept", methods=["GET", "POST"])
+    def team_accept():
+        token = request.args.get("token", "") or request.form.get("token", "")
+        if not token:
+            return "Invalid invitation link", 400
+        seat = get_seat_by_invite_token(token)
+        if seat is None:
+            return "Invalid or expired invitation. Ask the workspace owner to resend it.", 400
+
+        def accept_form(error=""):
+            err = f"<p>{html.escape(error)}</p>" if error else ""
+            return f"""
+            <h2>Join Workspace</h2>
+            {err}
+            <p>Set a password for <strong>{html.escape(seat['email'])}</strong> to join the team.</p>
+            <form method="POST">
+                <input type="hidden" name="token" value="{token}">
+                <p><input name="password" type="password" placeholder="Password (min 8 characters)" required minlength="8" autocomplete="new-password"></p>
+                <p><input name="confirm" type="password" placeholder="Confirm password" required autocomplete="new-password"></p>
+                <button type="submit">Accept Invitation</button>
+            </form>
+            """
+
+        if request.method == "POST":
+            password = request.form.get("password", "")
+            confirm = request.form.get("confirm", "")
+            if len(password) < 8:
+                return accept_form("Password must be at least 8 characters."), 400
+            if password != confirm:
+                return accept_form("Passwords do not match."), 400
+            tenant = get_tenant(seat['tenant_id'])
+            if not tenant:
+                return "This workspace no longer exists.", 400
+            conn = sqlite3.connect(MASTER_DB)
+            conn.execute(
+                "UPDATE tenant_seats SET password_hash = ?, status = 'active', "
+                "invite_token = NULL, invite_expires_at = NULL WHERE id = ?",
+                (_hash_password(password), seat['id']),
+            )
+            conn.commit()
+            conn.close()
+            session.clear()
+            session['tenant_id'] = tenant['id']
+            session['user'] = tenant['email']
+            session['seat_id'] = seat['id']
+            session['csrf_token'] = secrets.token_urlsafe(32)
+            session.permanent = True
+            update_tenant_login(tenant['id'])
+            return redirect(url_for("dashboard"))
+        return accept_form()
+
     @app.route("/upgrade", methods=["GET", "POST"])
     @require_tenant
     def upgrade():
         tenant = g.tenant
+        if not _is_owner_session():
+            return redirect(url_for("settings", error="Only the workspace owner can change the plan."))
         
         if request.method == "POST":
             new_plan = request.form.get("plan")
@@ -1434,8 +1786,8 @@ Sitemap: https://docswallow.com/sitemap.xml
             if not price_id or not STRIPE_AVAILABLE or not STRIPE_SECRET_KEY:
                 # Fallback: direct upgrade without payment (dev mode)
                 conn = sqlite3.connect(MASTER_DB)
-                conn.execute("UPDATE tenants SET plan = ?, status = 'active' WHERE id = ?", 
-                            (new_plan, tenant['id']))
+                conn.execute("UPDATE tenants SET plan = ?, status = 'active', storage_limit_mb = ? WHERE id = ?", 
+                            (new_plan, PLAN_STORAGE_MB.get(new_plan, 5000), tenant['id']))
                 conn.commit()
                 conn.close()
                 return redirect(url_for("dashboard"))
@@ -1495,8 +1847,8 @@ Sitemap: https://docswallow.com/sitemap.xml
                     if new_plan not in ('free', 'pro', 'team'):
                         new_plan = 'pro'
                     conn = sqlite3.connect(MASTER_DB)
-                    conn.execute("UPDATE tenants SET plan = ?, status = 'active' WHERE id = ?", 
-                                (new_plan, g.tenant['id']))
+                    conn.execute("UPDATE tenants SET plan = ?, status = 'active', storage_limit_mb = ? WHERE id = ?", 
+                                (new_plan, PLAN_STORAGE_MB.get(new_plan, 5000), g.tenant['id']))
                     conn.commit()
                     conn.close()
             except Exception as e:
@@ -1527,7 +1879,7 @@ Sitemap: https://docswallow.com/sitemap.xml
             tenant_id = _tenant_id_from_stripe_object(event['data']['object'])
             if tenant_id:
                 conn = sqlite3.connect(MASTER_DB)
-                conn.execute("UPDATE tenants SET plan = 'free', status = 'trial' WHERE id = ?", (tenant_id,))
+                conn.execute("UPDATE tenants SET plan = 'free', status = 'trial', storage_limit_mb = 500 WHERE id = ?", (tenant_id,))
                 conn.commit()
                 conn.close()
 

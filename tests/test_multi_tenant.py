@@ -177,6 +177,279 @@ def test_security_headers(mt_env):
     assert "max-age=63072000" in resp.headers.get("Strict-Transport-Security", "")
 
 
+# --- team seats / host-is-not-authentication -------------------------------
+
+
+def _signup_plan(client, plan, email="boss@example.com", subdomain="teamco", password="boss-password-123"):
+    resp = client.post(
+        "/signup",
+        data={"email": email, "subdomain": subdomain, "plan": plan, "password": password},
+    )
+    assert resp.status_code == 302
+    return resp
+
+
+def _seat(mt, email):
+    seat = mt.get_seat_by_email(email)
+    assert seat is not None, f"seat not found for {email}"
+    return seat
+
+
+def _team_with_member(mt, app):
+    owner = app.test_client()
+    _signup_plan(owner, "team")
+    csrf = _settings_csrf(owner)
+    resp = owner.post("/team/invite", data={"csrf_token": csrf, "email": "member@example.com"})
+    assert resp.status_code == 302 and "invited=1" in resp.headers["Location"]
+    token = _seat(mt, "member@example.com")["invite_token"]
+    member = app.test_client()
+    resp = member.post(
+        "/team/accept",
+        data={"token": token, "password": "member-pass-123", "confirm": "member-pass-123"},
+    )
+    assert resp.status_code == 302
+    return owner, member
+
+
+def test_host_subdomain_alone_does_not_authenticate(mt_env):
+    mt, app = mt_env
+    owner = app.test_client()
+    _signup(owner)  # subdomain "acme"
+    key = _api_key(owner)
+
+    anon = app.test_client()
+    for path in ("/dashboard", "/settings", "/team", "/search"):
+        resp = anon.get(path, headers={"Host": "acme.docswallow.com"})
+        assert resp.status_code == 302, path
+        assert "/login" in resp.headers["Location"]
+        assert key not in resp.get_data(as_text=True)
+
+    resp = anon.get("/", headers={"Host": "acme.docswallow.com"})
+    assert resp.status_code == 200  # landing, not a dashboard redirect
+
+    resp = anon.get("/api/documents", headers={"Host": "acme.docswallow.com"})
+    assert resp.status_code == 403
+
+    # API-key credential still works for the API on the tenant host.
+    resp = anon.get(
+        "/api/documents",
+        headers={"Host": "acme.docswallow.com", "X-API-Key": key},
+    )
+    assert resp.status_code == 200
+
+
+def test_team_invite_accept_and_member_login(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+
+    seat = _seat(mt, "member@example.com")
+    assert seat["status"] == "active" and seat["invite_token"] is None
+    assert member.get("/dashboard").status_code == 200
+    assert mt.get_tenant_by_email("boss@example.com")["storage_limit_mb"] == 25000
+
+    fresh = app.test_client()
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "wrong-password"}
+    ).status_code == 401
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "member-pass-123"}
+    ).status_code == 302
+
+    body = member.get("/team").get_data(as_text=True)
+    assert "member@example.com" in body
+    assert "Send Invitation" not in body  # read-only for members
+
+
+def test_member_cannot_owner_actions(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+    csrf = _settings_csrf(member)
+    key_before = mt.get_tenant_by_email("boss@example.com")["api_key"]
+
+    resp = member.post("/settings/rotate-api-key", data={"csrf_token": csrf})
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_tenant_by_email("boss@example.com")["api_key"] == key_before
+
+    resp = member.post("/settings/billing-portal", data={"csrf_token": csrf})
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert "billing.stripe.com" not in resp.headers["Location"]
+
+    resp = member.post(
+        "/settings/delete-account",
+        data={"csrf_token": csrf, "password": "member-pass-123"},
+    )
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_tenant_by_email("boss@example.com") is not None
+
+    resp = member.post(
+        "/team/invite", data={"csrf_token": csrf, "email": "outsider@example.com"}
+    )
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_seat_by_email("outsider@example.com") is None
+
+    seat_id = _seat(mt, "member@example.com")["id"]
+    resp = member.post("/team/remove", data={"csrf_token": csrf, "seat_id": seat_id})
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+    assert mt.get_seat_by_email("member@example.com") is not None
+
+    resp = member.get("/upgrade")
+    assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+
+
+def test_team_seat_limits(mt_env):
+    mt, app = mt_env
+    owner = app.test_client()
+    _signup_plan(owner, "team")
+    csrf = _settings_csrf(owner)
+    for i in range(1, 5):
+        resp = owner.post(
+            "/team/invite", data={"csrf_token": csrf, "email": f"m{i}@example.com"}
+        )
+        assert resp.status_code == 302 and "invited=1" in resp.headers["Location"]
+
+    tenant_id = mt.get_tenant_by_email("boss@example.com")["id"]
+    assert mt.seat_count(tenant_id) == 4  # owner + 4 = 5 seats (Team limit)
+
+    resp = owner.post(
+        "/team/invite",
+        data={"csrf_token": csrf, "email": "m5@example.com"},
+        follow_redirects=True,
+    )
+    assert "Seat limit reached" in resp.get_data(as_text=True)
+    assert mt.seat_count(tenant_id) == 4
+
+    # Free plan: owner only, invites blocked.
+    free = app.test_client()
+    _signup(free)
+    csrf = _settings_csrf(free)
+    resp = free.post(
+        "/team/invite",
+        data={"csrf_token": csrf, "email": "somemember@example.com"},
+        follow_redirects=True,
+    )
+    assert "Seat limit reached" in resp.get_data(as_text=True)
+    free_tid = mt.get_tenant_by_email("owner@example.com")["id"]
+    assert mt.seat_count(free_tid) == 0
+
+
+def test_team_invite_validation_and_accept_errors(mt_env):
+    mt, app = mt_env
+    owner = app.test_client()
+    _signup_plan(owner, "team")
+    csrf = _settings_csrf(owner)
+
+    def invite(email):
+        return owner.post(
+            "/team/invite",
+            data={"csrf_token": csrf, "email": email},
+            follow_redirects=True,
+        ).get_data(as_text=True)
+
+    assert "valid email" in invite("notanemail")
+    assert "workspace owner" in invite("boss@example.com")
+    assert "Invitation sent" in invite("member@example.com")
+    token1 = _seat(mt, "member@example.com")["invite_token"]
+    assert "already has an account" in invite("member@example.com")
+
+    resp = owner.post(
+        "/team/invite", data={"csrf_token": csrf, "email": "second@example.com"}
+    )
+    assert "invited=1" in resp.headers["Location"]
+    token2 = _seat(mt, "second@example.com")["invite_token"]
+
+    anon = app.test_client()
+    # Short password and mismatch are rejected without consuming the token.
+    resp = anon.post(
+        "/team/accept",
+        data={"token": token2, "password": "short", "confirm": "short"},
+    )
+    assert resp.status_code == 400 and "at least 8" in resp.get_data(as_text=True)
+    resp = anon.post(
+        "/team/accept",
+        data={"token": token2, "password": "long-enough-1", "confirm": "different-2"},
+    )
+    assert resp.status_code == 400 and "do not match" in resp.get_data(as_text=True)
+
+    # Expired invitation is rejected.
+    conn = sqlite3.connect(mt.MASTER_DB)
+    conn.execute(
+        "UPDATE tenant_seats SET invite_expires_at = '2000-01-01T00:00:00' "
+        "WHERE email = 'member@example.com'"
+    )
+    conn.commit()
+    conn.close()
+    resp = anon.get(f"/team/accept?token={token1}")
+    assert resp.status_code == 400 and "expired" in resp.get_data(as_text=True)
+
+    # The still-valid second invitation can complete.
+    resp = anon.post(
+        "/team/accept",
+        data={"token": token2, "password": "second-pass-123", "confirm": "second-pass-123"},
+    )
+    assert resp.status_code == 302
+
+
+def test_owner_removes_seat_and_member_session_invalidated(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+    assert member.get("/dashboard").status_code == 200
+
+    csrf = _settings_csrf(owner)
+    seat_id = _seat(mt, "member@example.com")["id"]
+    resp = owner.post("/team/remove", data={"csrf_token": csrf, "seat_id": seat_id})
+    assert resp.status_code == 302 and "removed=1" in resp.headers["Location"]
+    assert mt.get_seat_by_email("member@example.com") is None
+
+    # The removed member's existing session no longer authenticates.
+    resp = member.get("/dashboard")
+    assert resp.status_code == 302 and "/login" in resp.headers["Location"]
+
+    fresh = app.test_client()
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "member-pass-123"}
+    ).status_code == 401
+
+
+def test_member_change_password_and_reset(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+
+    csrf = _settings_csrf(member)
+    resp = member.post(
+        "/settings/change-password",
+        data={
+            "csrf_token": csrf,
+            "current_password": "member-pass-123",
+            "new_password": "member-new-pass-456",
+        },
+    )
+    assert resp.status_code == 302 and "changed=1" in resp.headers["Location"]
+
+    fresh = app.test_client()
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "member-pass-123"}
+    ).status_code == 401
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "member-new-pass-456"}
+    ).status_code == 302
+
+    # Password reset works for seats too.
+    fresh.post("/forgot-password", data={"email": "member@example.com"})
+    token = _seat(mt, "member@example.com")["reset_token"]
+    assert token
+    resp = fresh.post(
+        "/reset-password",
+        data={"token": token, "password": "ResetPw-789x", "confirm": "ResetPw-789x"},
+    )
+    assert resp.status_code == 200
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "ResetPw-789x"}
+    ).status_code == 302
+    assert fresh.post(
+        "/login", data={"email": "member@example.com", "password": "member-new-pass-456"}
+    ).status_code == 401
+
+
 # --- password login --------------------------------------------------------
 
 
