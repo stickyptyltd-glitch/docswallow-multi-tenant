@@ -382,16 +382,22 @@ def check_trials():
     return len(expired)
 
 def check_inactive():
-    """Delete expired/inactive tenants past grace period"""
+    """Delete expired tenants past the grace period.
+
+    Only tenants whose trial ended more than INACTIVE_DAYS ago are eligible,
+    and only when also inactive (never logged in, or last login before the
+    cutoff). Fresh trials must never match via NULL last_login_at.
+    """
     conn = sqlite3.connect(MASTER_DB)
     conn.row_factory = sqlite3.Row
-    
+
     cutoff = (datetime.utcnow() - timedelta(days=INACTIVE_DAYS)).isoformat()
     inactive = conn.execute("""
-        SELECT id, email, last_login_at FROM tenants 
-        WHERE status IN ('expired', 'trial') 
+        SELECT id, email, last_login_at FROM tenants
+        WHERE status = 'expired'
+        AND trial_ends_at < ?
         AND (last_login_at IS NULL OR last_login_at < ?)
-    """, (cutoff,)).fetchall()
+    """, (cutoff, cutoff)).fetchall()
     
     deleted = 0
     for row in inactive:
@@ -411,6 +417,59 @@ def cleanup_job():
     expired = check_trials()
     deleted = check_inactive()
     print(f"  Expired: {expired}, Deleted: {deleted}")
+
+# ============================================================
+# ADMIN AUTH
+# ============================================================
+def _require_admin():
+    """Gate platform admin routes behind DOCSWALLOW_ADMIN_TOKEN.
+
+    Accepts `Authorization: Bearer <token>` or `X-Admin-Token: <token>`.
+    Fails closed: 503 when no token is configured, 401 on mismatch.
+    Returns None when authorized, else a Flask response.
+    """
+    expected = os.environ.get("DOCSWALLOW_ADMIN_TOKEN", "")
+    if not expected:
+        return jsonify({"error": "Admin token not configured"}), 503
+    provided = ""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        provided = auth[7:].strip()
+    if not provided:
+        provided = request.headers.get("X-Admin-Token", "")
+    if not provided or not secrets.compare_digest(provided, expected):
+        return jsonify({"error": "Unauthorized"}), 401
+    return None
+
+def _stripe_obj_get(obj, key, default=None):
+    """Mapping-style access that works for dicts and stripe.StripeObject."""
+    try:
+        value = obj[key]
+    except Exception:
+        return default
+    return default if value is None else value
+
+def _tenant_id_from_stripe_object(obj) -> Optional[str]:
+    """Resolve tenant from a Stripe subscription/invoice object.
+
+    Prefers metadata.tenant_id, falls back to lookup by Stripe customer ID
+    (real subscription/invoice events reliably carry `customer`).
+    """
+    metadata = _stripe_obj_get(obj, 'metadata') or {}
+    tenant_id = _stripe_obj_get(metadata, 'tenant_id')
+    if tenant_id:
+        return tenant_id
+    customer_id = _stripe_obj_get(obj, 'customer')
+    if customer_id:
+        conn = sqlite3.connect(MASTER_DB)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT id FROM tenants WHERE stripe_customer_id = ?", (customer_id,)
+        ).fetchone()
+        conn.close()
+        if row:
+            return row['id']
+    return None
 
 # ============================================================
 # FLASK INTEGRATION
@@ -779,17 +838,15 @@ def create_multi_tenant_app() -> Flask:
         
         # Handle subscription events
         if event['type'] == 'customer.subscription.deleted':
-            sub = event['data']['object']
-            tenant_id = sub.metadata.get('tenant_id')
+            tenant_id = _tenant_id_from_stripe_object(event['data']['object'])
             if tenant_id:
                 conn = sqlite3.connect(MASTER_DB)
                 conn.execute("UPDATE tenants SET plan = 'free', status = 'trial' WHERE id = ?", (tenant_id,))
                 conn.commit()
                 conn.close()
-        
+
         elif event['type'] == 'invoice.payment_failed':
-            sub = event['data']['object']
-            tenant_id = sub.metadata.get('tenant_id')
+            tenant_id = _tenant_id_from_stripe_object(event['data']['object'])
             if tenant_id:
                 conn = sqlite3.connect(MASTER_DB)
                 conn.execute("UPDATE tenants SET status = 'suspended' WHERE id = ?", (tenant_id,))
@@ -807,10 +864,12 @@ def create_multi_tenant_app() -> Flask:
     # /api/passages, export, etc. come from the docswallow_api blueprint
     # registered below, tenant-scoped via _tenant_build_service().
     
-    # Admin routes (for you)
+    # Admin routes (token-gated via DOCSWALLOW_ADMIN_TOKEN)
     @app.route("/admin/tenants")
     def admin_tenants():
-        # Add auth in production!
+        denied = _require_admin()
+        if denied:
+            return denied
         conn = sqlite3.connect(MASTER_DB)
         conn.row_factory = sqlite3.Row
         tenants = conn.execute("SELECT * FROM tenants ORDER BY created_at DESC").fetchall()
@@ -824,6 +883,9 @@ def create_multi_tenant_app() -> Flask:
     
     @app.route("/admin/cleanup")
     def admin_cleanup():
+        denied = _require_admin()
+        if denied:
+            return denied
         cleanup_job()
         return "Cleanup done"
     

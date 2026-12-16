@@ -1,0 +1,251 @@
+"""Tests for the multi-tenant app: admin auth, cleanup safety, webhook
+tenant resolution, and tenant-scoped document API mounting."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib
+import io
+import json
+import re
+import sqlite3
+import time
+from datetime import datetime, timedelta
+
+import pytest
+
+ADMIN_TOKEN = "test-admin-token"
+WEBHOOK_SECRET = "whsec_testsecret"
+
+
+@pytest.fixture()
+def mt_env(tmp_path, monkeypatch):
+    """Reload multi_tenant_app against a temp workspace; restore blueprint patch."""
+    from docswallow import api_blueprint as api_bp_mod
+
+    orig_build_service = api_bp_mod.build_service
+
+    monkeypatch.setenv("DOCSWALLOW_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("DOCSWALLOW_TENANTS_ROOT", str(tmp_path / "tenants"))
+    monkeypatch.setenv("DOCSWALLOW_MASTER_DB", str(tmp_path / "master.db"))
+    monkeypatch.setenv("DOCSWALLOW_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("EMAIL_VERIFY_REQUIRED", "false")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET)
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+
+    import multi_tenant_app as mt
+
+    importlib.reload(mt)
+    app = mt.create_multi_tenant_app()
+    app.config["TESTING"] = True
+    yield mt, app
+    api_bp_mod.build_service = orig_build_service
+
+
+def _signup(client, email="owner@example.com", subdomain="acme"):
+    resp = client.post(
+        "/signup",
+        data={"email": email, "subdomain": subdomain, "plan": "free"},
+    )
+    assert resp.status_code == 302
+    return resp
+
+
+def _api_key(client):
+    html = client.get("/dashboard").get_data(as_text=True)
+    match = re.search(r"ds_[a-z0-9_]+", html)
+    assert match, "API key not found on dashboard"
+    return match.group(0)
+
+
+def _insert_tenant(mt, tenant_id, *, status="trial", trial_ends_days=13,
+                   last_login_days=None, stripe_customer_id=None, plan="free"):
+    now = datetime.utcnow()
+    conn = sqlite3.connect(mt.MASTER_DB)
+    conn.execute(
+        """
+        INSERT INTO tenants (id, email, subdomain, status, plan, trial_ends_at,
+                             last_login_at, stripe_customer_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            tenant_id,
+            f"{tenant_id}@example.com",
+            tenant_id,
+            status,
+            plan,
+            (now + timedelta(days=trial_ends_days)).isoformat(),
+            (now - timedelta(days=last_login_days)).isoformat() if last_login_days is not None else None,
+            stripe_customer_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+# --- admin auth ------------------------------------------------------------
+
+
+def test_admin_tenants_requires_token(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+
+    assert client.get("/admin/tenants").status_code == 401
+    assert client.get(
+        "/admin/tenants", headers={"Authorization": "Bearer wrong"}
+    ).status_code == 401
+
+    _signup(client)
+    resp = client.get("/admin/tenants", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"})
+    assert resp.status_code == 200
+    assert "owner@example.com" in resp.get_data(as_text=True)
+
+    resp = client.get("/admin/tenants", headers={"X-Admin-Token": ADMIN_TOKEN})
+    assert resp.status_code == 200
+
+
+def test_admin_cleanup_requires_token(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    assert client.get("/admin/cleanup").status_code == 401
+    resp = client.get("/admin/cleanup", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"})
+    assert resp.status_code == 200
+
+
+def test_admin_routes_fail_closed_without_configured_token(mt_env, monkeypatch):
+    mt, app = mt_env
+    monkeypatch.delenv("DOCSWALLOW_ADMIN_TOKEN", raising=False)
+    client = app.test_client()
+    assert client.get("/admin/tenants").status_code == 503
+
+
+# --- cleanup safety --------------------------------------------------------
+
+
+def test_cleanup_does_not_delete_fresh_trial(mt_env):
+    """Regression: NULL last_login_at on a fresh trial must not delete it."""
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+
+    resp = client.get("/admin/cleanup", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"})
+    assert resp.status_code == 200
+
+    conn = sqlite3.connect(mt.MASTER_DB)
+    count = conn.execute("SELECT COUNT(*) FROM tenants").fetchone()[0]
+    conn.close()
+    assert count == 1
+
+
+def test_check_inactive_grace_period(mt_env):
+    mt, app = mt_env
+    # Fresh trial, never logged in -> survives.
+    _insert_tenant(mt, "fresh", status="trial", trial_ends_days=13)
+    # Expired 30d ago, never logged in -> deleted.
+    _insert_tenant(mt, "oldnull", status="expired", trial_ends_days=-30)
+    # Expired 30d ago, last login 30d ago -> deleted.
+    _insert_tenant(mt, "oldinactive", status="expired", trial_ends_days=-30, last_login_days=30)
+    # Expired 30d ago but logged in yesterday -> survives.
+    _insert_tenant(mt, "oldactive", status="expired", trial_ends_days=-30, last_login_days=1)
+    # Trial (not yet flipped to expired) past end date -> survives check_inactive.
+    _insert_tenant(mt, "trialpast", status="trial", trial_ends_days=-30)
+
+    assert mt.check_inactive() == 2
+    assert mt.get_tenant("fresh") is not None
+    assert mt.get_tenant("oldnull") is None
+    assert mt.get_tenant("oldinactive") is None
+    assert mt.get_tenant("oldactive") is not None
+    assert mt.get_tenant("trialpast") is not None
+
+
+# --- webhook tenant resolution --------------------------------------------
+
+
+def _signed_payload(payload: dict, secret: str = WEBHOOK_SECRET):
+    raw = json.dumps(payload).encode()
+    ts = str(int(time.time()))
+    sig = hmac.new(secret.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+    return raw, f"t={ts},v1={sig}"
+
+
+def test_webhook_resolves_tenant_by_customer_id(mt_env):
+    pytest.importorskip("stripe")
+    mt, app = mt_env
+    _insert_tenant(
+        mt, "billable", status="active", plan="pro",
+        stripe_customer_id="cus_test123",
+    )
+    client = app.test_client()
+    payload = {
+        "id": "evt_test",
+        "type": "invoice.payment_failed",
+        "data": {"object": {"customer": "cus_test123", "metadata": {}}},
+    }
+    raw, header = _signed_payload(payload)
+    resp = client.post(
+        "/stripe/webhook", data=raw, content_type="application/json",
+        headers={"Stripe-Signature": header},
+    )
+    assert resp.status_code == 200
+    assert mt.get_tenant("billable")["status"] == "suspended"
+
+
+def test_webhook_rejects_bad_signature(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    resp = client.post(
+        "/stripe/webhook", data=b"{}", content_type="application/json",
+        headers={"Stripe-Signature": "t=1,v1=deadbeef"},
+    )
+    assert resp.status_code == 400
+
+
+# --- tenant-scoped document API -------------------------------------------
+
+
+def test_tenant_document_api_upload_and_isolation(mt_env):
+    mt, app = mt_env
+    client_a = app.test_client()
+    _signup(client_a, email="a@example.com", subdomain="alpha")
+    key_a = _api_key(client_a)
+    tid_a = key_a.split("_")[1]
+
+    resp = client_a.post(
+        "/api/documents",
+        data={
+            "file": (io.BytesIO(b"hello tenant api\n"), "note.txt"),
+            "collection_id": f"default-{tid_a}",
+        },
+        headers={"X-API-Key": key_a},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 201
+    doc_id = resp.get_json()["document"]["id"]
+
+    listed = client_a.get(
+        "/api/documents", headers={"X-API-Key": key_a}
+    ).get_json()
+    assert listed["total"] == 1
+
+    # Second tenant sees nothing and cannot fetch tenant A's document.
+    client_b = app.test_client()
+    _signup(client_b, email="b@example.com", subdomain="beta")
+    key_b = _api_key(client_b)
+    assert client_b.get(
+        "/api/documents", headers={"X-API-Key": key_b}
+    ).get_json()["total"] == 0
+    assert client_b.get(
+        f"/api/documents/{doc_id}", headers={"X-API-Key": key_b}
+    ).status_code == 404
+
+    # No API key and no session -> rejected.
+    anon = app.test_client()
+    assert anon.post(
+        "/api/documents",
+        data={
+            "file": (io.BytesIO(b"x\n"), "note.txt"),
+            "collection_id": f"default-{tid_a}",
+        },
+        content_type="multipart/form-data",
+    ).status_code in (302, 403)
