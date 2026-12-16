@@ -11,7 +11,9 @@ Each tenant gets:
 """
 
 import hashlib
+import html
 import os
+import tempfile
 import uuid
 import json
 import sqlite3
@@ -240,10 +242,13 @@ def create_stripe_customer(email: str, tenant_id: str) -> Optional[str]:
         print(f"[STRIPE] Failed to create customer: {e}")
         return None
 
-def create_stripe_checkout_session(customer_id: str, price_id: str, success_url: str, cancel_url: str, tenant_id: str) -> Optional[str]:
+def create_stripe_checkout_session(customer_id: str, price_id: str, success_url: str, cancel_url: str, tenant_id: str, plan: str = None) -> Optional[str]:
     """Create Stripe Checkout session and return session URL"""
     if not (STRIPE_AVAILABLE and STRIPE_SECRET_KEY):
         return None
+    metadata = {'tenant_id': tenant_id}
+    if plan:
+        metadata['plan'] = plan
     try:
         session = stripe.checkout.Session.create(
             customer=customer_id,
@@ -251,7 +256,7 @@ def create_stripe_checkout_session(customer_id: str, price_id: str, success_url:
             mode='subscription',
             success_url=success_url,
             cancel_url=cancel_url,
-            metadata={'tenant_id': tenant_id}
+            metadata=metadata
         )
         return session.url
     except Exception as e:
@@ -576,6 +581,7 @@ def _tenant_id_from_stripe_object(obj) -> Optional[str]:
 def create_multi_tenant_app() -> Flask:
     app = Flask(__name__)
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+    app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("DOCSWALLOW_MAX_UPLOAD_BYTES", "52428800"))
     
     init_master_db()
     
@@ -650,6 +656,48 @@ def create_multi_tenant_app() -> Flask:
         <h1>DocSwallow</h1>
         <p><a href="/signup">Start Free Trial</a> | <a href="/pricing">Pricing</a></p>
         """
+
+    @app.route("/pricing")
+    def pricing():
+        if g.tenant:
+            return redirect(url_for("dashboard"))
+        return """
+        <h1>DocSwallow Pricing</h1>
+        <div>
+            <h2>Free</h2>
+            <p>$0/mo — 14-day trial, then free tier</p>
+            <ul>
+                <li>500 MB storage</li>
+                <li>1 seat</li>
+                <li>PDF, TXT and Markdown upload</li>
+                <li>Search with page-level citations</li>
+            </ul>
+            <p><a href="/signup">Start Free Trial</a></p>
+        </div>
+        <div>
+            <h2>Pro</h2>
+            <p>$9/mo</p>
+            <ul>
+                <li>5 GB storage</li>
+                <li>1 seat</li>
+                <li>API access with personal API key</li>
+                <li>Everything in Free</li>
+            </ul>
+            <p><a href="/signup">Start Free Trial</a></p>
+        </div>
+        <div>
+            <h2>Team</h2>
+            <p>$39/mo</p>
+            <ul>
+                <li>5 seats, 5 GB per seat</li>
+                <li>Shared collections</li>
+                <li>Admin controls</li>
+                <li>Everything in Pro</li>
+            </ul>
+            <p><a href="/signup">Start Free Trial</a></p>
+        </div>
+        <p><a href="/">← Back to home</a></p>
+        """
     
     @app.route("/signup", methods=["GET", "POST"])
     def signup():
@@ -700,6 +748,7 @@ def create_multi_tenant_app() -> Flask:
             
             # Log them in
             session['tenant_id'] = tenant['tenant_id']
+            session.setdefault('csrf_token', secrets.token_urlsafe(32))
             return redirect(url_for("dashboard"))
         
         return """
@@ -875,6 +924,7 @@ def create_multi_tenant_app() -> Flask:
 
             session['tenant_id'] = tenant['id']
             session['user'] = tenant['email']
+            session.setdefault('csrf_token', secrets.token_urlsafe(32))
             session.permanent = True
             update_tenant_login(tenant['id'])
             return redirect(url_for("dashboard"))
@@ -922,27 +972,91 @@ def create_multi_tenant_app() -> Flask:
         with Session(g.tenant_db) as sess:
             doc_count = sess.execute(text("SELECT COUNT(*) FROM docswallow_documents")).scalar() or 0
             coll_count = sess.execute(text("SELECT COUNT(*) FROM docswallow_collections")).scalar() or 0
-            
+            recent_docs = sess.execute(text(
+                "SELECT title, lifecycle_status FROM docswallow_documents ORDER BY created_at DESC LIMIT 10"
+            )).fetchall()
+
             # Storage usage
             storage_bytes = sum(f.stat().st_size for f in g.tenant_storage.rglob("*") if f.is_file())
             storage_mb = storage_bytes / (1024 * 1024)
-        
+
         days_left = 0
         if tenant['status'] == 'trial':
             trial_end = datetime.fromisoformat(tenant['trial_ends_at'])
             days_left = max(0, (trial_end - datetime.utcnow()).days)
-        
+
+        session.setdefault('csrf_token', secrets.token_urlsafe(32))
+        if recent_docs:
+            docs_html = "".join(
+                f"<li>{html.escape(str(d[0]))} <em>({html.escape(str(d[1]))})</em></li>"
+                for d in recent_docs
+            )
+        else:
+            docs_html = "<li>No documents yet. Upload your first document above.</li>"
+        notice = ""
+        if request.args.get("uploaded"):
+            notice = f"<p>Uploaded: {html.escape(request.args['uploaded'])}</p>"
+        elif request.args.get("error"):
+            notice = f"<p>Upload failed: {html.escape(request.args['error'])}</p>"
+
         return f"""
         <h1>{tenant['subdomain']}.docswallow.com</h1>
-        <p>Plan: {tenant['plan']} | Status: {tenant['status']} 
+        <p>Plan: {tenant['plan']} | Status: {tenant['status']}
            {'| Trial: ' + str(days_left) + ' days left' if days_left else ''}</p>
         <p>Documents: {doc_count} | Collections: {coll_count} | Storage: {storage_mb:.1f} MB / {tenant['storage_limit_mb']} MB</p>
         <p><a href="/api/documents">API Docs</a> | <a href="/settings">Settings</a> | <a href="/logout">Logout</a></p>
+        <hr>
+        {notice}
+        <h3>Upload Document</h3>
+        <form method="POST" action="/upload" enctype="multipart/form-data">
+            <input type="hidden" name="csrf_token" value="{session['csrf_token']}">
+            <p><input type="file" name="file" required accept=".pdf,.txt,.md"></p>
+            <p><button type="submit">Upload</button></p>
+        </form>
+        <h3>Recent Documents</h3>
+        <ul>{docs_html}</ul>
         <hr>
         <h3>API Key</h3>
         <code>{tenant['api_key']}</code>
         <p>Use header: <code>X-API-Key: {tenant['api_key']}</code></p>
         """
+
+    @app.route("/upload", methods=["POST"])
+    @require_tenant
+    def dashboard_upload():
+        from docswallow.exceptions import AuthorizationError, NotFoundError, StorageError, ValidationError
+
+        token = request.form.get("csrf_token", "")
+        expected = session.get("csrf_token", "")
+        if not token or not expected or not secrets.compare_digest(token, expected):
+            return "Invalid CSRF token", 400
+        upload = request.files.get("file")
+        if not upload or not upload.filename:
+            return redirect(url_for("dashboard", error="No file selected."))
+
+        service = _tenant_build_service()
+        tmp_path = None
+        try:
+            collections = service.list_collections(None, g.tenant['email'])
+            if not collections:
+                return redirect(url_for("dashboard", error="No collection available."))
+            collection_id = collections[0]["id"]
+            filename = upload.filename
+            with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(filename)[1]) as tmp:
+                upload.save(tmp.name)
+                tmp_path = tmp.name
+            service.ingest_upload(collection_id, tmp_path, filename, actor=g.tenant['email'])
+            title = filename.rsplit(".", 1)[0] if "." in filename else filename
+            return redirect(url_for("dashboard", uploaded=title))
+        except (NotFoundError, ValidationError, StorageError, AuthorizationError) as exc:
+            return redirect(url_for("dashboard", error=str(exc)))
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            service.session.close()
     
     @app.route("/settings")
     @require_tenant
@@ -995,7 +1109,7 @@ def create_multi_tenant_app() -> Flask:
                 success_url = f"{base_url}/upgrade/success?session_id={{CHECKOUT_SESSION_ID}}"
                 cancel_url = f"{base_url}/upgrade"
                 checkout_url = create_stripe_checkout_session(
-                    stripe_customer_id, price_id, success_url, cancel_url, tenant['id']
+                    stripe_customer_id, price_id, success_url, cancel_url, tenant['id'], plan=new_plan
                 )
                 if checkout_url:
                     return redirect(checkout_url)
@@ -1023,7 +1137,16 @@ def create_multi_tenant_app() -> Flask:
             try:
                 checkout_session = stripe.checkout.Session.retrieve(session_id)
                 if checkout_session.payment_status == "paid":
-                    new_plan = checkout_session.metadata.get('plan', 'pro')
+                    session_tenant = _stripe_obj_get(checkout_session.metadata, 'tenant_id')
+                    if session_tenant and session_tenant != g.tenant['id']:
+                        return """
+                        <h2>Upgrade Successful!</h2>
+                        <p>Your subscription is now active.</p>
+                        <p><a href="/dashboard">→ Go to Dashboard</a></p>
+                        """
+                    new_plan = _stripe_obj_get(checkout_session.metadata, 'plan', 'pro')
+                    if new_plan not in ('free', 'pro', 'team'):
+                        new_plan = 'pro'
                     conn = sqlite3.connect(MASTER_DB)
                     conn.execute("UPDATE tenants SET plan = ?, status = 'active' WHERE id = ?", 
                                 (new_plan, g.tenant['id']))

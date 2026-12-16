@@ -382,6 +382,75 @@ def test_send_email_uses_resend_api_when_configured(mt_env, monkeypatch):
     assert "docswallow.com" in captured["json"]["from"]
 
 
+# --- pricing / stripe plan metadata ---------------------------------------
+
+
+def test_pricing_page(mt_env):
+    mt, app = mt_env
+    resp = app.test_client().get("/pricing")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert "Pro" in body and "$9" in body
+    assert "Team" in body and "$39" in body
+
+
+def test_checkout_session_metadata_includes_plan(mt_env, monkeypatch):
+    pytest.importorskip("stripe")
+    mt, app = mt_env
+    monkeypatch.setattr(mt, "STRIPE_AVAILABLE", True)
+    monkeypatch.setattr(mt, "STRIPE_SECRET_KEY", "sk_test_fake")
+    captured = {}
+
+    class FakeSession:
+        url = "https://checkout.stripe.com/test"
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return FakeSession()
+
+    monkeypatch.setattr(mt.stripe.checkout.Session, "create", staticmethod(fake_create))
+    url = mt.create_stripe_checkout_session(
+        "cus_x", "price_y", "https://ok", "https://cancel", "tenant123", plan="team"
+    )
+    assert url == "https://checkout.stripe.com/test"
+    assert captured["metadata"] == {"tenant_id": "tenant123", "plan": "team"}
+
+
+# --- dashboard upload -------------------------------------------------------
+
+
+def test_dashboard_browser_upload_with_csrf(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    _signup(client)
+
+    dash = client.get("/dashboard").get_data(as_text=True)
+    match = re.search(r'name="csrf_token" value="([^"]+)"', dash)
+    assert match, "CSRF token not found on dashboard"
+    csrf = match.group(1)
+
+    # Missing CSRF token is rejected.
+    resp = client.post(
+        "/upload",
+        data={"file": (io.BytesIO(b"hello dashboard\n"), "board.txt")},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 400
+
+    resp = client.post(
+        "/upload",
+        data={
+            "file": (io.BytesIO(b"hello dashboard\n"), "board.txt"),
+            "csrf_token": csrf,
+        },
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 302
+
+    dash = client.get("/dashboard").get_data(as_text=True)
+    assert "board" in dash
+
+
 # --- tenant-scoped document API -------------------------------------------
 
 
