@@ -450,6 +450,31 @@ def test_member_change_password_and_reset(mt_env):
     ).status_code == 401
 
 
+def test_member_dashboard_hides_api_key(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+    key = mt.get_tenant_by_email("boss@example.com")["api_key"]
+
+    assert key in owner.get("/dashboard").get_data(as_text=True)
+
+    body = member.get("/dashboard").get_data(as_text=True)
+    assert key not in body
+    assert "visible to the workspace owner only" in body
+
+
+def test_member_api_actor_attribution(mt_env):
+    mt, app = mt_env
+    owner, member = _team_with_member(mt, app)
+
+    assert member.get("/api/documents").status_code == 200
+    with member.session_transaction() as sess:
+        assert sess["user"] == "member@example.com"
+
+    assert owner.get("/api/documents").status_code == 200
+    with owner.session_transaction() as sess:
+        assert sess["user"] == "boss@example.com"
+
+
 # --- password login --------------------------------------------------------
 
 

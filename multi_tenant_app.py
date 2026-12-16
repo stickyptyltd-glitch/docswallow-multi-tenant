@@ -844,7 +844,11 @@ def create_multi_tenant_app() -> Flask:
             # and CSRF checks. Only for /api/ paths; tenancy is enforced by
             # the per-tenant DB/storage in _tenant_build_service().
             if request.path.startswith("/api/") and g.authenticated:
-                session["user"] = tenant["email"]
+                if g.seat_id:
+                    seat = get_seat_by_id(g.seat_id)
+                    session["user"] = seat['email'] if seat else tenant["email"]
+                else:
+                    session["user"] = tenant["email"]
                 session["permissions"] = ["docswallow:read", "docswallow:write"]
                 if "csrf_token" not in session:
                     session["csrf_token"] = secrets.token_urlsafe(32)
@@ -1365,6 +1369,15 @@ Sitemap: https://docswallow.com/sitemap.xml
         elif request.args.get("error"):
             notice = f"<p>Upload failed: {html.escape(request.args['error'])}</p>"
 
+        if _is_owner_session():
+            api_key_block = f"""
+        <h3>API Key</h3>
+        <code>{tenant['api_key']}</code>
+        <p>Use header: <code>X-API-Key: {tenant['api_key']}</code></p>
+        """
+        else:
+            api_key_block = "<p>The workspace API key is visible to the workspace owner only.</p>"
+
         return f"""
         <h1>{tenant['subdomain']}.docswallow.com</h1>
         <p>Plan: {tenant['plan']} | Status: {tenant['status']}
@@ -1382,9 +1395,7 @@ Sitemap: https://docswallow.com/sitemap.xml
         <h3>Recent Documents</h3>
         <ul>{docs_html}</ul>
         <hr>
-        <h3>API Key</h3>
-        <code>{tenant['api_key']}</code>
-        <p>Use header: <code>X-API-Key: {tenant['api_key']}</code></p>
+        {api_key_block}
         """
 
     @app.route("/upload", methods=["POST"])
