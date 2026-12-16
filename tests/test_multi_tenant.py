@@ -155,6 +155,26 @@ def test_robots_txt_and_sitemap(mt_env):
     # Behind Railway's TLS edge, X-Forwarded-Proto must yield https locs.
     resp = client.get("/sitemap.xml", headers={"X-Forwarded-Proto": "https"})
     assert "<loc>https://" in resp.get_data(as_text=True)
+
+
+def test_security_headers(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+
+    resp = client.get("/")
+    assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+    assert resp.headers.get("X-Frame-Options") == "DENY"
+    csp = resp.headers.get("Content-Security-Policy", "")
+    assert "default-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "object-src 'none'" in csp
+    # Plain http (local tests): no HSTS.
+    assert "Strict-Transport-Security" not in resp.headers
+
+    # Behind the TLS edge (X-Forwarded-Proto https): HSTS is emitted.
+    resp = client.get("/", headers={"X-Forwarded-Proto": "https"})
+    assert "max-age=63072000" in resp.headers.get("Strict-Transport-Security", "")
     assert "/pricing" in body
 
 
