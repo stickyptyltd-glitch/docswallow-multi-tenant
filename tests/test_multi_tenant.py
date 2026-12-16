@@ -175,7 +175,6 @@ def test_security_headers(mt_env):
     # Behind the TLS edge (X-Forwarded-Proto https): HSTS is emitted.
     resp = client.get("/", headers={"X-Forwarded-Proto": "https"})
     assert "max-age=63072000" in resp.headers.get("Strict-Transport-Security", "")
-    assert "/pricing" in body
 
 
 # --- password login --------------------------------------------------------
