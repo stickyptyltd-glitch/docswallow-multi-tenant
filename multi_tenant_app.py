@@ -117,30 +117,35 @@ def send_email(to: str, subject: str, body: str) -> bool:
     """Send email. Returns True on success.
 
     Uses the Resend HTTP API when RESEND_API_KEY is set (SMTP egress is
-    blocked/times out on some PaaS), otherwise falls back to SMTP.
+    blocked/times out on some PaaS, and Resend's edge returns Cloudflare
+    1010 for urllib's default UA from datacenter IPs, so `requests` with a
+    browser UA is used), otherwise falls back to SMTP.
     """
     if RESEND_API_KEY:
+        payload = {
+            "from": f"DocSwallow <{EMAIL_FROM}>",
+            "to": [to],
+            "subject": subject,
+            "html": body,
+        }
+        headers = {
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+            ),
+        }
         try:
-            import json as _json
-            import urllib.request
+            import requests
 
-            payload = _json.dumps({
-                "from": f"DocSwallow <{EMAIL_FROM}>",
-                "to": [to],
-                "subject": subject,
-                "html": body,
-            }).encode()
-            req = urllib.request.Request(
-                "https://api.resend.com/emails",
-                data=payload,
-                method="POST",
-                headers={
-                    "Authorization": f"Bearer {RESEND_API_KEY}",
-                    "Content-Type": "application/json",
-                },
+            resp = requests.post(
+                "https://api.resend.com/emails", json=payload, headers=headers, timeout=15
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return resp.status in (200, 201)
+            if resp.status_code in (200, 201):
+                return True
+            print(f"[EMAIL] Resend API failed to {to}: HTTP {resp.status_code} {resp.text[:200]}")
+            return False
         except Exception as e:
             print(f"[EMAIL] Resend API failed to {to}: {e}")
             return False
