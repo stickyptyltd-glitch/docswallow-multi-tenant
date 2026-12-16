@@ -34,6 +34,7 @@ def mt_env(tmp_path, monkeypatch):
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET)
     monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
     monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("SMTP_PASS", raising=False)
 
     import multi_tenant_app as mt
 
@@ -156,6 +157,81 @@ def test_login_legacy_tenant_without_password_hash_rejected(mt_env):
         data={"email": "legacy@example.com", "password": "test-password-123"},
     )
     assert resp.status_code == 401
+
+
+# --- password reset --------------------------------------------------------
+
+
+def test_password_reset_flow(mt_env):
+    mt, app = mt_env
+    _signup(app.test_client())
+
+    client = app.test_client()
+    resp = client.post("/forgot-password", data={"email": "owner@example.com"})
+    assert resp.status_code == 200
+    assert "If an account exists" in resp.get_data(as_text=True)
+
+    token = mt.get_tenant_by_email("owner@example.com")["reset_token"]
+    assert token
+
+    # Short / mismatched passwords rejected, token still usable.
+    resp = client.post("/reset-password", data={"token": token, "password": "short", "confirm": "short"})
+    assert resp.status_code == 400
+    resp = client.post("/reset-password", data={"token": token, "password": "NewPw-12345", "confirm": "nope-nope"})
+    assert resp.status_code == 400
+
+    resp = client.post(
+        "/reset-password",
+        data={"token": token, "password": "NewPw-12345", "confirm": "NewPw-12345"},
+    )
+    assert resp.status_code == 200
+    assert mt.get_tenant_by_email("owner@example.com")["reset_token"] is None
+
+    # Token is single-use.
+    resp = client.post(
+        "/reset-password",
+        data={"token": token, "password": "AnotherPw-1", "confirm": "AnotherPw-1"},
+    )
+    assert resp.status_code == 400
+
+    # Old password rejected, new password works.
+    assert client.post(
+        "/login", data={"email": "owner@example.com", "password": "test-password-123"}
+    ).status_code == 401
+    assert client.post(
+        "/login", data={"email": "owner@example.com", "password": "NewPw-12345"}
+    ).status_code == 302
+
+
+def test_forgot_password_unknown_email_generic_response(mt_env):
+    mt, app = mt_env
+    client = app.test_client()
+    resp = client.post("/forgot-password", data={"email": "ghost@example.com"})
+    assert resp.status_code == 200
+    assert "If an account exists" in resp.get_data(as_text=True)
+    assert mt.get_tenant_by_email("ghost@example.com") is None
+
+
+def test_reset_password_expired_token_rejected(mt_env):
+    mt, app = mt_env
+    _signup(app.test_client())
+    client = app.test_client()
+    client.post("/forgot-password", data={"email": "owner@example.com"})
+    token = mt.get_tenant_by_email("owner@example.com")["reset_token"]
+
+    conn = sqlite3.connect(mt.MASTER_DB)
+    conn.execute(
+        "UPDATE tenants SET reset_token_expires_at = ? WHERE email = ?",
+        ((datetime.utcnow() - timedelta(hours=2)).isoformat(), "owner@example.com"),
+    )
+    conn.commit()
+    conn.close()
+
+    resp = client.post(
+        "/reset-password",
+        data={"token": token, "password": "NewPw-12345", "confirm": "NewPw-12345"},
+    )
+    assert resp.status_code == 400
 
 
 # --- admin auth ------------------------------------------------------------

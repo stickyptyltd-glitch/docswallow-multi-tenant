@@ -97,12 +97,19 @@ def init_master_db():
             email_verified INTEGER DEFAULT 0,
             verify_token TEXT,
             stripe_customer_id TEXT,
-            password_hash TEXT
+            password_hash TEXT,
+            reset_token TEXT,
+            reset_token_expires_at TIMESTAMP
         )
     """)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(tenants)")}
-    if "password_hash" not in cols:
-        conn.execute("ALTER TABLE tenants ADD COLUMN password_hash TEXT")
+    for col_name, col_type in (
+        ("password_hash", "TEXT"),
+        ("reset_token", "TEXT"),
+        ("reset_token_expires_at", "TIMESTAMP"),
+    ):
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE tenants ADD COLUMN {col_name} {col_type}")
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_tenants_email ON tenants(email)
     """)
@@ -192,6 +199,27 @@ def send_verification_email(email: str, token: str, base_url: str) -> bool:
             <p>This link expires in 24 hours.</p>
             <hr style="margin: 24px 0; border-color: #dce5e9;">
             <p style="font-size: 12px; color: #3e5766;">If you didn't sign up for DocSwallow, you can ignore this email.</p>
+        </div>
+    </body>
+    </html>
+    """
+    return send_email(email, subject, body)
+
+def send_password_reset_email(email: str, token: str, base_url: str) -> bool:
+    """Send password reset link (valid 1 hour)"""
+    reset_url = f"{base_url}/reset-password?token={token}"
+    subject = "Reset your DocSwallow password"
+    body = f"""
+    <html>
+    <body style="font-family: system-ui, sans-serif; line-height: 1.6; color: #152934;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h1 style="color: #075f59;">DocSwallow</h1>
+            <p>We received a request to reset your password.</p>
+            <p><a href="{reset_url}" style="display: inline-block; background: #075f59; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px;">Reset Password</a></p>
+            <p>Or copy this link: <br><small>{reset_url}</small></p>
+            <p>This link expires in 1 hour. If you didn't request a password reset, you can ignore this email.</p>
+            <hr style="margin: 24px 0; border-color: #dce5e9;">
+            <p style="font-size: 12px; color: #3e5766;">DocSwallow</p>
         </div>
     </body>
     </html>
@@ -720,6 +748,97 @@ def create_multi_tenant_app() -> Flask:
         <p>Your account is now active. You can <a href="/login">sign in</a> to start your 14-day free trial.</p>
         """
     
+    @app.route("/forgot-password", methods=["GET", "POST"])
+    def forgot_password():
+        if request.method == "POST":
+            email = request.form.get("email", "").strip().lower()
+            tenant = get_tenant_by_email(email) if email else None
+            if tenant:
+                token = secrets.token_urlsafe(32)
+                expires = (datetime.utcnow() + timedelta(hours=1)).isoformat()
+                conn = sqlite3.connect(MASTER_DB)
+                conn.execute(
+                    "UPDATE tenants SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?",
+                    (token, expires, tenant['id']),
+                )
+                conn.commit()
+                conn.close()
+                base_url = request.url_root.rstrip('/')
+                send_password_reset_email(email, token, base_url)
+            # Generic response either way (no account enumeration)
+            return """
+            <h2>Check Your Email</h2>
+            <p>If an account exists for that email, a password reset link is on its way.</p>
+            <p><a href="/login">← Back to sign in</a></p>
+            """
+        return """
+        <h2>Forgot Password</h2>
+        <form method="POST">
+            <p><input name="email" type="email" placeholder="Email" required></p>
+            <button type="submit">Send Reset Link</button>
+        </form>
+        <p><a href="/login">← Back to sign in</a></p>
+        """
+
+    @app.route("/reset-password", methods=["GET", "POST"])
+    def reset_password():
+        token = request.args.get("token", "") or request.form.get("token", "")
+        if not token:
+            return "Invalid reset link", 400
+        tenant = None
+        conn = sqlite3.connect(MASTER_DB)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM tenants WHERE reset_token = ?", (token,)).fetchone()
+        conn.close()
+        if row:
+            tenant = dict(row)
+            expires_at = tenant.get('reset_token_expires_at')
+            if not expires_at or datetime.utcnow() > datetime.fromisoformat(expires_at):
+                tenant = None
+        if tenant is None:
+            return "Invalid or expired reset link. Please request a new one.", 400
+
+        if request.method == "POST":
+            password = request.form.get("password", "")
+            confirm = request.form.get("confirm", "")
+            error = None
+            if len(password) < 8:
+                error = "Password must be at least 8 characters."
+            elif password != confirm:
+                error = "Passwords do not match."
+            if error:
+                return f"""
+                <h2>Reset Password</h2>
+                <p>{error}</p>
+                <form method="POST">
+                    <input type="hidden" name="token" value="{token}">
+                    <p><input name="password" type="password" placeholder="New password" required minlength="8" autocomplete="new-password"></p>
+                    <p><input name="confirm" type="password" placeholder="Confirm new password" required autocomplete="new-password"></p>
+                    <button type="submit">Reset Password</button>
+                </form>
+                """, 400
+            conn = sqlite3.connect(MASTER_DB)
+            conn.execute(
+                "UPDATE tenants SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL, email_verified = 1 WHERE id = ?",
+                (_hash_password(password), tenant['id']),
+            )
+            conn.commit()
+            conn.close()
+            return """
+            <h2>Password Reset</h2>
+            <p>Your password has been reset. You can <a href="/login">sign in</a> now.</p>
+            """
+
+        return f"""
+        <h2>Reset Password</h2>
+        <form method="POST">
+            <input type="hidden" name="token" value="{token}">
+            <p><input name="password" type="password" placeholder="New password" required minlength="8" autocomplete="new-password"></p>
+            <p><input name="confirm" type="password" placeholder="Confirm new password" required autocomplete="new-password"></p>
+            <button type="submit">Reset Password</button>
+        </form>
+        """
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "POST":
@@ -771,7 +890,7 @@ def create_multi_tenant_app() -> Flask:
             <p><input name="password" type="password" placeholder="Password" required autocomplete="current-password"></p>
             <button type="submit">Sign In</button>
         </form>
-        <p><a href="/">← Back</a> | <a href="/signup">Create account</a></p>
+        <p><a href="/">← Back</a> | <a href="/signup">Create account</a> | <a href="/forgot-password">Forgot password?</a></p>
         """
     
     @app.route("/logout")
