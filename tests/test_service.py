@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+
 import pytest
 
 from docswallow.exceptions import NotFoundError, ValidationError
@@ -243,10 +246,12 @@ def test_export_collection(service, session):
     ws = _make_workspace(session)
     coll = _make_collection(session, ws, "Export Coll")
 
-    result = service.export_collection(coll.id, "alice", format="csl")
-    assert result["collection_id"] == coll.id
-    assert result["format"] == "csl"
-    assert result["document_count"] == 0
+    content, mime, filename = service.export_collection(coll.id, "alice", format="csl")
+    assert mime == "application/vnd.citationstyles.csl+json"
+    assert filename.endswith(".csl.json")
+    data = json.loads(content)
+    assert isinstance(data, list)
+    assert len(data) == 0
 
 
 def test_export_collection_unsupported_format_raises(service, session):
@@ -255,3 +260,120 @@ def test_export_collection_unsupported_format_raises(service, session):
 
     with pytest.raises(ValidationError):
         service.export_collection(coll.id, "alice", format="xml")
+
+
+def test_export_collection_zip(service, session):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Zip Coll")
+
+    content, mime, filename = service.export_collection(coll.id, "alice", format="zip")
+    assert mime == "application/zip"
+    assert filename.endswith(".zip")
+    assert b"manifest.json" in content
+
+
+def test_list_inbox_empty(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Inbox Coll")
+    result = service.list_inbox("alice")
+    assert result["path"] == config.inbox_path
+    assert result["items"] == []
+    assert result["batch_limit"] == 10
+    assert result["truncated"] is False
+
+
+def test_list_inbox_with_files(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Inbox Coll")
+    # Create some files in the inbox
+    os.makedirs(config.inbox_path, exist_ok=True)
+    with open(os.path.join(config.inbox_path, "doc1.txt"), "w") as f:
+        f.write("hello world")
+    with open(os.path.join(config.inbox_path, "doc2.md"), "w") as f:
+        f.write("# heading")
+    # Non-allowed extension should be skipped
+    with open(os.path.join(config.inbox_path, "doc3.exe"), "w") as f:
+        f.write("binary")
+    # Subdirectory should be skipped
+    os.makedirs(os.path.join(config.inbox_path, "subdir"), exist_ok=True)
+
+    result = service.list_inbox("alice")
+    names = [item["name"] for item in result["items"]]
+    assert "doc1.txt" in names
+    assert "doc2.md" in names
+    assert "doc3.exe" not in names
+    assert result["truncated"] is False
+
+
+def test_list_inbox_truncated(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Inbox Coll")
+    os.makedirs(config.inbox_path, exist_ok=True)
+    for i in range(15):
+        with open(os.path.join(config.inbox_path, f"doc{i:02d}.txt"), "w") as f:
+            f.write("content")
+
+    result = service.list_inbox("alice")
+    assert len(result["items"]) == 10
+    assert result["truncated"] is True
+
+
+def test_import_inbox(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Import Coll")
+    os.makedirs(config.inbox_path, exist_ok=True)
+    with open(os.path.join(config.inbox_path, "import1.txt"), "w") as f:
+        f.write("import content one")
+    with open(os.path.join(config.inbox_path, "import2.md"), "w") as f:
+        f.write("# import content two")
+
+    result = service.import_inbox(coll.id, ["import1.txt", "import2.md"], "alice")
+    assert result["imported"] == 2
+    assert result["duplicates"] == 0
+    assert result["failed"] == 0
+    assert len(result["results"]) == 2
+    for r in result["results"]:
+        assert r["ok"] is True
+        assert r["duplicate"] is False
+
+
+def test_import_inbox_duplicate(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Dup Coll")
+    os.makedirs(config.inbox_path, exist_ok=True)
+    with open(os.path.join(config.inbox_path, "dup.txt"), "w") as f:
+        f.write("duplicate content")
+
+    # Import once
+    service.import_inbox(coll.id, ["dup.txt"], "alice")
+    # Import again - should be duplicate
+    result = service.import_inbox(coll.id, ["dup.txt"], "alice")
+    assert result["imported"] == 0
+    assert result["duplicates"] == 1
+    assert result["failed"] == 0
+    assert result["results"][0]["duplicate"] is True
+
+
+def test_import_inbox_missing_file(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "Missing Coll")
+
+    result = service.import_inbox(coll.id, ["nonexistent.txt"], "alice")
+    assert result["imported"] == 0
+    assert result["duplicates"] == 0
+    assert result["failed"] == 1
+    assert result["results"][0]["ok"] is False
+    assert "not found" in result["results"][0]["error"]
+
+
+def test_import_inbox_bad_extension(service, session, config):
+    ws = _make_workspace(session)
+    coll = _make_collection(session, ws, "BadExt Coll")
+    os.makedirs(config.inbox_path, exist_ok=True)
+    with open(os.path.join(config.inbox_path, "bad.exe"), "w") as f:
+        f.write("binary")
+
+    result = service.import_inbox(coll.id, ["bad.exe"], "alice")
+    assert result["failed"] == 1
+    assert result["results"][0]["ok"] is False
+    assert "extension" in result["results"][0]["error"].lower()

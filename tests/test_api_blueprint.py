@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 
@@ -65,6 +66,7 @@ def service(app):
         database_url="sqlite:///:memory:",
         scan_uploads=False,
         default_retention_days=90,
+        inbox_path=os.path.join(os.environ["DOCSWALLOW_STORAGE_ROOT"], "inbox"),
     )
     return DocSwallowService(config, sess)
 
@@ -214,7 +216,8 @@ def test_delete_document(client, service):
     assert resp.status_code == 200
 
 
-def test_ocr_page_stub(client, service):
+def test_ocr_page(client, service):
+    """OCR page endpoint runs tesseract on the stored original."""
     doc_id, _ = _make_doc(service)
     with client.session_transaction() as sess:
         _auth(sess)
@@ -222,10 +225,11 @@ def test_ocr_page_stub(client, service):
         f"/api/documents/{doc_id}/pages/1/ocr",
         headers={"X-CSRF-Token": "test-csrf-token"},
     )
-    assert resp.status_code == 202
+    assert resp.status_code == 422
     data = resp.get_json()
     assert data["page"] == 1
-    assert "OCR backend not wired" in data["note"]
+    assert data["ocr_text"] is None
+    assert "OCR failed or page unreadable" in data["note"]
 
 
 def test_passages_empty(client):
@@ -250,14 +254,75 @@ def test_online_search_stub(client):
     assert resp.get_json() == {"results": [], "total": 0, "next": None}
 
 
-def test_inbox_stub(client):
+def test_inbox(client, service):
+    _, coll_id = _make_doc(service)
+    os.makedirs(service.config.inbox_path, exist_ok=True)
+    with open(os.path.join(service.config.inbox_path, "inbox1.txt"), "w") as f:
+        f.write("inbox content")
     with client.session_transaction() as sess:
         sess["permissions"] = ["docswallow:read"]
     resp = client.get("/api/inbox")
     assert resp.status_code == 200
     data = resp.get_json()
-    assert data["items"] == []
     assert data["batch_limit"] == 10
+    assert data["truncated"] is False
+    names = [item["name"] for item in data["items"]]
+    assert "inbox1.txt" in names
+
+
+def test_inbox_import(client, service):
+    doc_id, coll_id = _make_doc(service)
+    os.makedirs(service.config.inbox_path, exist_ok=True)
+    with open(os.path.join(service.config.inbox_path, "import1.txt"), "w") as f:
+        f.write("import content")
+    with client.session_transaction() as sess:
+        _auth(sess)
+    resp = client.post(
+        "/api/inbox/import",
+        json={"collection": coll_id, "names": ["import1.txt"]},
+        headers={"X-CSRF-Token": "test-csrf-token"},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["imported"] == 1
+    assert data["duplicates"] == 0
+    assert data["failed"] == 0
+
+
+def test_inbox_import_duplicate(client, service):
+    doc_id, coll_id = _make_doc(service)
+    os.makedirs(service.config.inbox_path, exist_ok=True)
+    with open(service.config.inbox_path + "/dup.txt", "w") as f:
+        f.write("dup content")
+    with client.session_transaction() as sess:
+        _auth(sess)
+    # Import once
+    client.post(
+        "/api/inbox/import",
+        json={"collection": coll_id, "names": ["dup.txt"]},
+        headers={"X-CSRF-Token": "test-csrf-token"},
+    )
+    # Import again - duplicate
+    resp = client.post(
+        "/api/inbox/import",
+        json={"collection": coll_id, "names": ["dup.txt"]},
+        headers={"X-CSRF-Token": "test-csrf-token"},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["duplicates"] == 1
+    assert data["imported"] == 0
+
+
+def test_inbox_import_missing_collection(client, service):
+    with client.session_transaction() as sess:
+        _auth(sess)
+    resp = client.post(
+        "/api/inbox/import",
+        json={"collection": "00000000-0000-0000-000000000000", "names": ["x.txt"]},
+        headers={"X-CSRF-Token": "test-csrf-token"},
+    )
+    assert resp.status_code == 404
 
 
 def test_export_collection(client, service):
@@ -266,9 +331,11 @@ def test_export_collection(client, service):
         sess["permissions"] = ["docswallow:read"]
     resp = client.get(f"/api/collections/{coll_id}/export/csl")
     assert resp.status_code == 200
-    data = resp.get_json()
-    assert data["format"] == "csl"
-    assert data["collection_id"] == coll_id
+    assert resp.headers.get("Content-Type", "").startswith("application/vnd.citationstyles.csl+json")
+    assert "attachment" in resp.headers.get("Content-Disposition", "")
+    data = resp.get_data()
+    parsed = json.loads(data)
+    assert isinstance(parsed, list)
 
 
 def test_csrf_protected_write(client):

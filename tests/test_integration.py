@@ -60,6 +60,7 @@ def app():
         database_url=f"sqlite:///{db_path}",
         scan_uploads=False,
         default_retention_days=90,
+        inbox_path=os.path.join(storage_root, "inbox"),
     )
     service = DocSwallowService(config, sess)
     ws = Workspace(name="Integration WS", owner="alice")
@@ -209,7 +210,7 @@ def test_permission_required_api(client):
     assert resp.status_code == 403
 
 
-def test_ocr_page_stub_api(client):
+def test_ocr_page_api(client):
     seed = client.application.config["TEST_SEED"]
     with client.session_transaction() as sess:
         _auth(sess)
@@ -217,7 +218,8 @@ def test_ocr_page_stub_api(client):
         f"/api/documents/{seed['doc_id']}/pages/1/ocr",
         headers={"X-CSRF-Token": "integration-csrf-token"},
     )
-    assert resp.status_code == 202
+    assert resp.status_code == 422
     data = resp.get_json()
     assert data["page"] == 1
-    assert "OCR backend not wired" in data["note"]
+    assert data["ocr_text"] is None
+    assert "OCR failed or page unreadable" in data["note"]

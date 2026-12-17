@@ -23,3 +23,6 @@ Flask-Migrate==4.0.5
 WTForms==3.2.1
 python-magic==0.4.27
 pdfminer.six==20251230
+pytesseract==0.3.13
+Pillow==11.2.1
+sentence-transformers==3.0.1

@@ -357,8 +357,15 @@ def export_collection(collection_id: str):
     format = request.args.get("format", "csl")
     service = build_service()
     try:
-        result = service.export_collection(collection_id, _actor(), format=format)
-        return jsonify(result)
+        content, mime, filename = service.export_collection(collection_id, _actor(), format=format)
+        return Response(
+            content,
+            mimetype=mime,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(content)),
+            },
+        )
     except (NotFoundError, ValidationError) as exc:
         return jsonify({"error": str(exc)}), 400
     finally:
@@ -395,18 +402,29 @@ def download_document_original(document_id: str):
 @csrf_protect
 @no_store
 def ocr_page(document_id: str, page_number: int):
-    """Run OCR on a specific page of a document (stub; OCR backend not wired)."""
+    """Run OCR on a specific page of a document."""
+    from docswallow.parsers_ocr import ocr_page as ocr_page_helper
     service = build_service()
     try:
-        service.get_document_original(document_id, _actor())
+        original = service.get_document_original(document_id, _actor())
+        data = service.storage.read(original["storage_ref"])
+        text = ocr_page_helper(data, page_number)
+        if text is None:
+            return jsonify({
+                "document_id": document_id,
+                "page": page_number,
+                "note": "OCR failed or page unreadable.",
+                "ocr_text": None,
+            }), 422
         return jsonify({
             "document_id": document_id,
             "page": page_number,
-            "note": "OCR backend not wired; scanned pages need OCR review.",
-            "ocr_text": None,
-        }), 202
+            "ocr_text": text,
+        }), 200
     except NotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
+    except StorageError as exc:
+        return jsonify({"error": str(exc)}), 500
     finally:
         service.session.close()
 

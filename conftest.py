@@ -29,6 +29,7 @@ def config():
         database_url="sqlite:///:memory:",
         scan_uploads=False,
         default_retention_days=90,
+        inbox_path=tempfile.mkdtemp(prefix="docswallow-inbox-"),
     )
 
 

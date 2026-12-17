@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f766e">
+  <title>Log in — DocSwallow</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #f8fafc;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --teal: #0f766e;
+      --teal-hover: #0d6a63;
+      --teal-light: #eefaff;
+      --mint: #d1fae5;
+      --warm: #fdf2dc;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --radius: 16px;
+      --shadow: 0 20px 40px -10px rgba(15, 23, 42, 0.08), 0 4px 12px -4px rgba(15, 23, 42, 0.04);
+      --shadow-card: 0 8px 24px -6px rgba(15, 23, 42, 0.05);
+      --gradient: linear-gradient(135deg, #0f766e 0%, #14b8a6 100%);
+      font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 16px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --canvas: #020617;
+        --paper: #0b1220;
+        --ink: #f1f5f9;
+        --muted: #94a3b8;
+        --line: #1e293b;
+        --teal: #2dd4bf;
+        --teal-hover: #22c55e;
+        --teal-light: #064e3b;
+        --mint: #065f46;
+        --warm: #451a03;
+        --danger: #f87171;
+        --danger-bg: #450a0a;
+        --shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.4);
+        --shadow-card: 0 8px 24px -4px rgba(0, 0, 0, 0.25);
+      }
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: #020617;
+      --paper: #0b1220;
+      --ink: #f1f5f9;
+      --muted: #94a3b8;
+      --line: #1e293b;
+      --teal: #2dd4bf;
+      --teal-hover: #22c55e;
+      --teal-light: #064e3b;
+      --mint: #065f46;
+      --warm: #451a03;
+      --danger: #f87171;
+      --danger-bg: #450a0a;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --canvas: #f8fafc;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --teal: #0f766e;
+      --teal-hover: #0d6a63;
+      --teal-light: #eefaff;
+      --mint: #d1fae5;
+      --warm: #fdf2dc;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--canvas);
+      line-height: 1.6;
+      font-feature-settings: "cv01" 1, "cv02" 1, "ss01" 1;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow-x: hidden;
+    }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    a { color: var(--teal); text-decoration: none; }
+    :focus-visible { outline: 3px solid #818cf8; outline-offset: 3px; border-radius: 6px; }
+    input[type="checkbox"] { accent-color: var(--teal); width: 17px; height: 17px; }
+    h1, h2, h3, h4, p { margin: 0; }
+    h2 { font-size: 2rem; font-weight: 800; letter-spacing: -0.04em; line-height: 1.15; }
+    .lead { font-size: 1.1rem; color: var(--muted); line-height: 1.7; }
+    [hidden], .hidden { display: none !important; }
+    .blob {
+      position: fixed;
+      z-index: -1;
+      border-radius: 50%;
+      filter: blur(80px);
+      opacity: 0.12;
+      animation: float 14s ease-in-out infinite;
+    }
+    .blob-1 { top: -10%; left: -8%; width: 700px; height: 700px; background: var(--teal); }
+    .blob-2 { bottom: -12%; right: -8%; width: 600px; height: 600px; background: #14b8a6; animation-delay: -5s; }
+    .blob-3 { top: 35%; left: 45%; width: 500px; height: 500px; background: #0ea5e9; opacity: 0.06; animation-delay: -9s; }
+    @keyframes float {
+      0%, 100% { transform: translate(0, 0) scale(1); }
+      33% { transform: translate(40px, -60px) scale(1.1); }
+      66% { transform: translate(-30px, 50px) scale(0.9); }
+    }
+    .login-wrapper { width: 100%; max-width: 440px; padding: 0 clamp(18px, 4vw, 48px); }
+    .login-card { background: var(--paper); border: 1px solid var(--line); border-radius: 28px; padding: 48px 40px; box-shadow: var(--shadow); }
+    .login-header { text-align: center; margin-bottom: 32px; }
+    .login-brand { display: flex; align-items: center; gap: 10px; justify-content: center; font-size: 1.125rem; font-weight: 800; letter-spacing: -0.04em; color: var(--ink); margin-bottom: 16px; }
+    .login-brand-mark {
+      width: 34px; height: 34px;
+      border-radius: 10px;
+      background: var(--gradient);
+      display: grid; place-items: center;
+      color: #fff; font-size: 18px; font-weight: 900;
+    }
+    .login-card h2 { margin-bottom: 8px; }
+    .login-card p { color: var(--muted); margin-bottom: 24px; }
+    .form-group { margin-bottom: 18px; }
+    .form-group label { display: block; font-size: 0.9rem; font-weight: 600; color: var(--ink); margin-bottom: 8px; }
+    .form-group input {
+      width: 100%; background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+      padding: 12px 16px; font-size: 1rem; color: var(--ink); transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .form-group input:focus {
+      border-color: var(--teal); box-shadow: 0 0 0 4px color-mix(in srgb, var(--teal) 12%, transparent); outline: none;
+    }
+    .form-options { display: flex; align-items: center; justify-content: space-between; font-size: 0.9rem; margin-bottom: 24px; }
+    .form-options a { color: var(--teal); font-weight: 600; font-size: 0.9rem; }
+    .form-options a:hover { text-decoration: underline; }
+    .checkbox-label { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--muted); font-size: 0.9rem; }
+    .btn-primary { background: var(--teal); color: #fff; border: none; border-radius: 12px; padding: 14px 26px; font-weight: 700; font-size: 1rem; width: 100%; transition: all 150ms ease; }
+    .btn-primary:hover { background: var(--teal-hover); transform: translateY(-2px); box-shadow: 0 8px 20px -3px color-mix(in srgb, var(--teal) 40%, transparent); }
+    .divider { display: flex; align-items: center; gap: 16px; margin: 24px 0; color: var(--muted); font-size: 0.85rem; }
+    .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+    .btn-outline { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 14px 26px; font-weight: 700; font-size: 1rem; width: 100%; transition: all 150ms ease; }
+    .btn-outline:hover { background: #f8fafc; border-color: #cbd5e1; }
+    .error-msg { background: var(--danger-bg); color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 12px; padding: 12px 16px; font-size: 0.9rem; margin-bottom: 20px; display: none; }
+    .success-msg { background: var(--mint); color: #115e59; border: 1px solid #b7f2e5; border-radius: 12px; padding: 12px 16px; font-size: 0.9rem; margin-bottom: 20px; display: none; }
+    .footer-note { text-align: center; font-size: 0.9rem; color: var(--muted); margin-top: 28px; }
+    .footer-note a { color: var(--teal); font-weight: 600; }
+    @media (max-width: 480px) {
+      .login-card { padding: 36px 24px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="blob blob-1"></div>
+  <div class="blob blob-2"></div>
+  <div class="blob blob-3"></div>
+
+  <div class="login-wrapper">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="login-brand">
+          <span class="login-brand-mark" aria-hidden="true">DS</span>DocSwallow
+        </div>
+        <h2>Welcome back</h2>
+        <p class="lead">Sign in to access your research library.</p>
+      </div>
+
+      <div id="loginError" class="error-msg">Invalid email or password. Please try again.</div>
+      <div id="loginSuccess" class="success-msg">Account created successfully! You can now sign in.</div>
+
+      <form id="loginForm" novalidate>
+        <div class="form-group">
+          <label for="loginEmail">Email address</label>
+          <input id="loginEmail" type="email" required placeholder="you@example.com">
+        </div>
+        <div class="form-group">
+          <label for="loginPassword">Password</label>
+          <input id="loginPassword" type="password" required placeholder="••••••••">
+        </div>
+        <div class="form-options">
+          <label class="checkbox-label">
+            <input type="checkbox"> Remember me
+          </label>
+          <a href="#">Forgot password?</a>
+        </div>
+        <button class="btn-primary" type="submit">Sign in</button>
+      </form>
+
+      <div class="divider"><span>Or continue with</span></div>
+
+      <button class="btn-outline" type="button">Create account</button>
+
+      <p class="footer-note">New to DocSwallow? <a href="pricing.html">View pricing</a></p>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById('loginForm');
+    const error = document.getElementById('loginError');
+    const success = document.getElementById('loginSuccess');
+
+    // Check for mode from URL (e.g. ?mode=signup)
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('mode') === 'signup') {
+      success.style.display = 'block';
+    }
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const email = document.getElementById('loginEmail').value;
+      const password = document.getElementById('loginPassword').value;
+
+      // Demo mode: accept any input and redirect to app
+      if (email && password) {
+        error.style.display = 'none';
+        localStorage.setItem('docswallow_auth', 'true');
+        window.location.href = 'app.html';
+      } else {
+        error.style.display = 'block';
+      }
+    });
+  </script>
+</body>
+</html>

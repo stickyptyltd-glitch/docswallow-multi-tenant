@@ -772,8 +772,9 @@ function showPassage(result) {
   entry.className = "passage-card";
   entry.dataset.document = result.id;
   const version = result.source_versions.length ? result.source_versions.join(", ") : result.version;
+  const score = result.score !== undefined ? Math.round((result.score || 0) * 100) : 0;
   entry.innerHTML = '<strong>' + esc(result.title) + '</strong>' +
-    '<div class="detail-meta">' + esc([result.collection, result.citation, label(result.review_state)].join(" · ")) + '</div>' +
+    '<div class="detail-meta">' + esc([result.collection, result.citation, label(result.review_state), score + "% match"].join(" · ")) + '</div>' +
     '<blockquote class="source-box">' + esc(result.text) + '</blockquote>' +
     '<div class="detail-meta">' + esc(result.page_counts ? pdfOutcome(result.page_counts) : result.coverage_note) + '</div>' +
     '<div class="detail-meta">' + esc("Version " + version + " · Added " + result.created_at.slice(0, 10) +
@@ -812,6 +813,9 @@ $("#passageForm").onsubmit = async event => {
     }
     passageStatus.textContent = (result.more ? "Showing the first " : "") + result.results.length +
       (result.results.length === 1 ? " matching passage." : " matching passages. Compare the wording and numbers across sources.");
+    if (result.summary) {
+      passageStatus.textContent += " " + result.summary;
+    }
     result.results.forEach(showPassage);
   } catch (error) {
     if (version === passageVersion) {

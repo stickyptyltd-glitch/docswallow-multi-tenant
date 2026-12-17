@@ -239,18 +239,42 @@ def create_collection():
 @no_store
 def list_documents():
     collection_id = request.args.get("collection_id")
+    collection_name = request.args.get("collection")
     status = request.args.get("status")
+    extension = request.args.get("extension")
+    year_from = request.args.get("year_from")
+    year_to = request.args.get("year_to")
     q = request.args.get("q", "").strip()
     page = int(request.args.get("page", "1"))
     per_page = int(request.args.get("per_page", "50"))
     service = build_service()
     try:
+        if not collection_id and collection_name:
+            coll = (
+                service.session.query(Collection)
+                .filter_by(name=collection_name)
+                .first()
+            )
+            if coll:
+                collection_id = coll.id
         documents = service.list_documents(collection_id, _actor(), status=status)
         results = []
         for d in documents:
             doc = service.session.get(Document, d["id"])
             coll = service.session.get(Collection, doc.collection_id)
             results.append(_doc_summary(service.session, doc, coll.name if coll else ""))
+        if extension:
+            results = [d for d in results if d.get("extension", "").lower() == extension.lower()]
+        if year_from or year_to:
+            try:
+                yf = int(year_from) if year_from else 0
+                yt = int(year_to) if year_to else 9999
+                results = [
+                    d for d in results
+                    if yf <= (d.get("date") and int(d["date"][:4]) or 0) <= yt
+                ]
+            except (ValueError, TypeError):
+                pass
         if q:
             results = [d for d in results if q.lower() in d["title"].lower() or q.lower() in (d.get("citation") or "").lower()]
         total = len(results)
@@ -270,12 +294,21 @@ def upload_document():
     if "file" not in request.files:
         return jsonify({"error": "file is required"}), 400
     collection_id = request.form.get("collection_id")
-    if not collection_id:
-        return jsonify({"error": "collection_id is required"}), 400
-    upload = request.files["file"]
-    filename = upload.filename or "upload"
+    collection_name = request.form.get("collection")
+    filename = request.files["file"].filename or "upload"
     service = build_service()
     try:
+        if not collection_id and collection_name:
+            coll = (
+                service.session.query(Collection)
+                .filter_by(name=collection_name)
+                .first()
+            )
+            if coll:
+                collection_id = coll.id
+        if not collection_id:
+            return jsonify({"error": "collection_id is required"}), 400
+        upload = request.files["file"]
         with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(filename)[1]) as tmp:
             upload.save(tmp.name)
             tmp_path = tmp.name
@@ -341,11 +374,21 @@ def delete_document(document_id: str):
 @no_store
 def record_review(document_id: str):
     data = request.get_json(silent=True) or {}
-    decision_type = data.get("decision_type", "source_fidelity")
     decision = data.get("decision")
+    decision_type = data.get("decision_type")
     note = data.get("rationale", data.get("note"))
     if not decision:
         return jsonify({"error": "decision is required"}), 400
+    if decision_type:
+        # Direct API format: decision_type + decision passed through.
+        pass
+    elif decision == "source_checked":
+        decision_type = "source_fidelity"
+        decision = "approved"
+    elif decision in ("needs_correction", "pending", "approved"):
+        decision_type = "source_fidelity"
+    else:
+        return jsonify({"error": f"Invalid decision: {decision}"}), 400
     service = build_service()
     try:
         rd = service.record_review_decision(document_id, decision_type, decision, actor=_actor(), note=note)
@@ -385,17 +428,28 @@ def download_document_original(document_id: str):
 @csrf_protect
 @no_store
 def ocr_page(document_id: str, page_number: int):
+    from docswallow.parsers_ocr import ocr_page as ocr_page_helper
     service = build_service()
     try:
-        service.get_document_original(document_id, _actor())
+        original = service.get_document_original(document_id, _actor())
+        data = service.storage.read(original["storage_ref"])
+        text = ocr_page_helper(data, page_number)
+        if text is None:
+            return jsonify({
+                "document_id": document_id,
+                "page": page_number,
+                "note": "OCR failed or page unreadable.",
+                "ocr_text": None,
+            }), 422
         return jsonify({
             "document_id": document_id,
             "page": page_number,
-            "note": "OCR backend not wired; scanned pages need OCR review.",
-            "ocr_text": None,
-        }), 202
+            "ocr_text": text,
+        }), 200
     except NotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
+    except StorageError as exc:
+        return jsonify({"error": str(exc)}), 500
     finally:
         service.session.close()
 
@@ -408,14 +462,31 @@ def ocr_page(document_id: str, page_number: int):
 def passages():
     q = request.args.get("q", "").strip()
     collection_id = request.args.get("collection_id")
+    collection_name = request.args.get("collection")
     service = build_service()
     try:
         if not q:
             return jsonify({"results": [], "total": 0, "more": False})
-        workspace_id = request.args.get("workspace_id")
-        if not workspace_id or not collection_id:
-            return jsonify({"error": "workspace_id and collection_id are required"}), 400
+        # Resolve collection_id from name if needed
+        if not collection_id and collection_name:
+            coll = (
+                service.session.query(Collection)
+                .filter_by(name=collection_name)
+                .first()
+            )
+            if coll:
+                collection_id = coll.id
+        if not collection_id:
+            return jsonify({"error": "collection is required"}), 400
+        coll = service.session.get(Collection, collection_id)
+        if coll is None:
+            return jsonify({"error": "Collection not found"}), 404
+        workspace_id = coll.workspace_id
         results = service.search(q, workspace_id, collection_id, _actor(), limit=20)
+        # AI summarization: rank results by hybrid score, summarize top matches
+        results = sorted(results, key=lambda r: r.get("score", 0), reverse=True)
+        top = results[:5]
+        summary = _summarize_results(q, top)
         return jsonify({
             "results": [
                 {
@@ -429,14 +500,36 @@ def passages():
                     "version": r["version_id"],
                     "created_at": "",
                     "clinical_currency": "unassessed",
+                    "score": r.get("score", 0),
                 }
                 for r in results
             ],
             "total": len(results),
             "more": False,
+            "summary": summary,
         })
     finally:
         service.session.close()
+
+
+def _summarize_results(query: str, results: list[dict]) -> str | None:
+    """Simple extractive summarization of top search results.
+
+    Returns a one-sentence summary of what the results contain, or None
+    if there are no results.
+    """
+    if not results:
+        return None
+    titles = [r.get("title", "Untitled") for r in results if r.get("title")]
+    if not titles:
+        return None
+    if len(titles) == 1:
+        return f"Found 1 match in “{titles[0]}” for “{query}”."
+    top_title = titles[0]
+    others = titles[1:]
+    if len(others) == 1:
+        return f"Found matches in “{top_title}” and “{others[0]}” for “{query}”."
+    return f"Found matches in “{top_title}” and {len(others)} other sources for “{query}”."
 
 
 # --- online (stubs) ----------------------------------------------------------
@@ -456,13 +549,18 @@ def online_import():
     return jsonify({"duplicate": False, "document": {"id": "", "collection": "", "page_counts": {"total": 0, "extracted": 0, "ocr_required": [], "failed": []}}})
 
 
-# --- inbox (stubs) -----------------------------------------------------------
+# --- inbox ---------------------------------------------------------------------
 
 @bp.route("/inbox", methods=["GET"])
 @require_permission("docswallow:read")
 @no_store
 def inbox():
-    return jsonify({"path": "", "items": [], "batch_limit": 10, "truncated": False})
+    service = build_service()
+    try:
+        result = service.list_inbox(_actor())
+        return jsonify(result)
+    finally:
+        service.session.close()
 
 
 @bp.route("/inbox/import", methods=["POST"])
@@ -470,7 +568,21 @@ def inbox():
 @csrf_protect
 @no_store
 def inbox_import():
-    return jsonify({"results": [], "imported": 0, "duplicates": 0, "failed": 0})
+    data = request.get_json(silent=True) or {}
+    collection_id = data.get("collection")
+    names = data.get("names", [])
+    if not collection_id:
+        return jsonify({"error": "collection is required"}), 400
+    if not isinstance(names, list) or not names:
+        return jsonify({"error": "names is required"}), 400
+    service = build_service()
+    try:
+        result = service.import_inbox(collection_id, names, _actor())
+        return jsonify(result)
+    except NotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    finally:
+        service.session.close()
 
 
 # --- export ------------------------------------------------------------------
@@ -481,8 +593,15 @@ def inbox_import():
 def export_collection(collection_id: str, format: str):
     service = build_service()
     try:
-        result = service.export_collection(collection_id, _actor(), format=format)
-        return jsonify(result)
+        content, mime, filename = service.export_collection(collection_id, _actor(), format=format)
+        return Response(
+            content,
+            mimetype=mime,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(content)),
+            },
+        )
     except (NotFoundError, ValidationError) as exc:
         return jsonify({"error": str(exc)}), 400
     finally:

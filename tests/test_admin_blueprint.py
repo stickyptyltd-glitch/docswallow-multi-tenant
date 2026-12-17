@@ -252,8 +252,8 @@ def test_download_missing_document_returns_404(client):
     assert resp.status_code == 404
 
 
-def test_ocr_page_stub(client):
-    """OCR page endpoint returns a 202 stub (OCR backend not wired)."""
+def test_ocr_page(client):
+    """OCR page endpoint runs tesseract on the stored original."""
     doc_id, _ = _setup_document_with_version()
 
     with client.session_transaction() as sess:
@@ -264,11 +264,12 @@ def test_ocr_page_stub(client):
         f"/admin/docswallow/documents/{doc_id}/pages/1/ocr",
         headers={"X-CSRF-Token": "test-csrf-token"},
     )
-    assert resp.status_code == 202
+    assert resp.status_code == 422
     data = resp.get_json()
     assert data["document_id"] == doc_id
     assert data["page"] == 1
-    assert "OCR backend not wired" in data["note"]
+    assert data["ocr_text"] is None
+    assert "OCR failed or page unreadable" in data["note"]
 
 
 def test_app_factory_registers_routes():

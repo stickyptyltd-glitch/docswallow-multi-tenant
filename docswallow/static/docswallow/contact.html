@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f766e">
+  <title>Contact — DocSwallow</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #f8fafc;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --teal: #0f766e;
+      --teal-hover: #0d6a63;
+      --teal-light: #eefaff;
+      --mint: #d1fae5;
+      --warm: #fdf2dc;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --radius: 16px;
+      --shadow: 0 20px 40px -10px rgba(15, 23, 42, 0.08), 0 4px 12px -4px rgba(15, 23, 42, 0.04);
+      --shadow-card: 0 8px 24px -6px rgba(15, 23, 42, 0.05);
+      --gradient: linear-gradient(135deg, #0f766e 0%, #14b8a6 100%);
+      font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 16px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --canvas: #020617;
+        --paper: #0b1220;
+        --ink: #f1f5f9;
+        --muted: #94a3b8;
+        --line: #1e293b;
+        --teal: #2dd4bf;
+        --teal-hover: #22c55e;
+        --teal-light: #064e3b;
+        --mint: #065f46;
+        --warm: #451a03;
+        --danger: #f87171;
+        --danger-bg: #450a0a;
+        --shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.4);
+        --shadow-card: 0 8px 24px -4px rgba(0, 0, 0, 0.25);
+      }
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: #020617;
+      --paper: #0b1220;
+      --ink: #f1f5f9;
+      --muted: #94a3b8;
+      --line: #1e293b;
+      --teal: #2dd4bf;
+      --teal-hover: #22c55e;
+      --teal-light: #064e3b;
+      --mint: #065f46;
+      --warm: #451a03;
+      --danger: #f87171;
+      --danger-bg: #450a0a;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --canvas: #f8fafc;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --teal: #0f766e;
+      --teal-hover: #0d6a63;
+      --teal-light: #eefaff;
+      --mint: #d1fae5;
+      --warm: #fdf2dc;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--canvas);
+      line-height: 1.6;
+      font-feature-settings: "cv01" 1, "cv02" 1, "ss01" 1;
+      overflow-x: hidden;
+    }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    a { color: var(--teal); text-decoration: none; }
+    :focus-visible { outline: 3px solid #818cf8; outline-offset: 3px; border-radius: 6px; }
+    input[type="checkbox"] { accent-color: var(--teal); width: 17px; height: 17px; }
+    button:disabled { cursor: default; opacity: 0.55; }
+    h1, h2, h3, h4, p { margin: 0; }
+    h2 { font-size: 2.25rem; font-weight: 800; letter-spacing: -0.04em; line-height: 1.15; }
+    h3 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
+    .lead { font-size: 1.25rem; color: var(--muted); line-height: 1.7; max-width: 64ch; }
+    [hidden], .hidden { display: none !important; }
+    .blob {
+      position: fixed;
+      z-index: -1;
+      border-radius: 50%;
+      filter: blur(80px);
+      opacity: 0.12;
+      animation: float 14s ease-in-out infinite;
+    }
+    .blob-1 { top: -10%; left: -8%; width: 700px; height: 700px; background: var(--teal); }
+    .blob-2 { bottom: -12%; right: -8%; width: 600px; height: 600px; background: #14b8a6; animation-delay: -5s; }
+    .blob-3 { top: 35%; left: 45%; width: 500px; height: 500px; background: #0ea5e9; opacity: 0.06; animation-delay: -9s; }
+    @keyframes float {
+      0%, 100% { transform: translate(0, 0) scale(1); }
+      33% { transform: translate(40px, -60px) scale(1.1); }
+      66% { transform: translate(-30px, 50px) scale(0.9); }
+    }
+    .navbar {
+      background: color-mix(in srgb, var(--paper) 90%, transparent);
+      border-bottom: 1px solid var(--line);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      backdrop-filter: blur(12px);
+    }
+    .nav-inner { max-width: 1280px; margin: 0 auto; padding: 0 clamp(18px, 4vw, 48px); height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 1.125rem; font-weight: 800; letter-spacing: -0.04em; color: var(--ink); white-space: nowrap; }
+    .brand-mark {
+      width: 34px; height: 34px;
+      border-radius: 10px;
+      background: var(--gradient);
+      display: grid; place-items: center;
+      color: #fff; font-size: 18px; font-weight: 900;
+      box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--teal) 40%, transparent);
+    }
+    .nav-links { display: flex; align-items: center; gap: 28px; font-size: 0.95rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
+    .nav-links a:hover { color: var(--teal); }
+    .nav-actions { display: flex; align-items: center; gap: 12px; }
+    .nav-ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); border-radius: 10px; padding: 8px 18px; font-weight: 600; font-size: 0.9rem; }
+    .nav-ghost:hover { background: #f8fafc; }
+    .nav-primary { background: var(--teal); color: #fff; border: none; border-radius: 10px; padding: 10px 20px; font-weight: 700; font-size: 0.9rem; box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--teal) 35%, transparent); }
+    .nav-primary:hover { background: var(--teal-hover); transform: translateY(-1px); }
+    .menu-btn { display: none; background: none; border: none; font-size: 1.5rem; color: var(--ink); }
+    .section { padding: clamp(50px, 6vw, 100px) clamp(18px, 4vw, 48px); max-width: 1280px; margin: 0 auto; }
+    .section-head { text-align: center; max-width: 60ch; margin: 0 auto 48px; }
+    .section-eyebrow { font-size: 0.85rem; font-weight: 700; color: var(--teal); text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 12px; display: block; }
+    .contact-grid { display: grid; grid-template-columns: 1fr 420px; gap: 48px; align-items: start; }
+    .contact-info h3 { margin-bottom: 16px; font-size: 1.5rem; }
+    .contact-info p { color: var(--muted); line-height: 1.8; margin-bottom: 24px; }
+    .contact-detail { display: flex; gap: 14px; margin-bottom: 20px; align-items: flex-start; }
+    .contact-icon { width: 44px; height: 44px; border-radius: 12px; background: var(--teal-light); color: var(--teal); display: grid; place-items: center; font-size: 1.25rem; flex-shrink: 0; }
+    .contact-detail div h4 { font-size: 0.95rem; margin-bottom: 2px; color: var(--ink); }
+    .contact-detail div span { color: var(--muted); font-size: 0.9rem; }
+    .contact-form { background: var(--paper); border: 1px solid var(--line); border-radius: 24px; padding: 40px 36px; }
+    .form-group { margin-bottom: 20px; }
+    .form-group label { display: block; font-size: 0.9rem; font-weight: 600; color: var(--ink); margin-bottom: 8px; }
+    .form-group input, .form-group select, .form-group textarea {
+      width: 100%; background: var(--paper); border: 1px solid var(--line); border-radius: 10px;
+      padding: 10px 14px; font-size: 0.95rem; color: var(--ink); transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .form-group input:focus, .form-group select:focus, .form-group textarea:focus {
+      border-color: var(--teal); box-shadow: 0 0 0 4px color-mix(in srgb, var(--teal) 12%, transparent); outline: none;
+    }
+    .form-group textarea { min-height: 120px; resize: vertical; font-family: inherit; }
+    .btn-primary { background: var(--teal); color: #fff; border: none; border-radius: 12px; padding: 14px 26px; font-weight: 700; font-size: 1rem; width: 100%; transition: all 150ms ease; }
+    .btn-primary:hover { background: var(--teal-hover); transform: translateY(-2px); box-shadow: 0 8px 20px -3px color-mix(in srgb, var(--teal) 40%, transparent); }
+    .success-msg { background: var(--mint); color: #115e59; border: 1px solid #b7f2e5; border-radius: 12px; padding: 16px 20px; margin-top: 20px; font-size: 0.95rem; }
+    footer { border-top: 1px solid var(--line); background: var(--paper); padding: 56px clamp(18px, 4vw, 48px) 32px; margin-top: 40px; }
+    .footer-grid { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 32px; max-width: 1280px; margin: 0 auto 40px; }
+    .footer-brand { display: flex; align-items: center; gap: 10px; font-size: 1.125rem; font-weight: 800; color: var(--ink); margin-bottom: 16px; }
+    .footer-p { color: var(--muted); font-size: 0.9rem; line-height: 1.7; max-width: 34ch; }
+    .footer-col h4 { color: var(--ink); margin-bottom: 16px; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 700; }
+    .footer-col ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    .footer-col a { color: var(--muted); font-size: 0.9rem; }
+    .footer-col a:hover { color: var(--teal); }
+    .footer-bottom { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; border-top: 1px solid var(--line); padding-top: 24px; font-size: 0.8rem; color: var(--muted); max-width: 1280px; margin: 0 auto; }
+    @media (max-width: 900px) {
+      .contact-grid { grid-template-columns: 1fr; gap: 32px; }
+      .footer-grid { grid-template-columns: 1fr 1fr; gap: 24px; }
+      .nav-links { display: none; position: absolute; top: 72px; left: 0; right: 0; background: var(--paper); border-bottom: 1px solid var(--line); flex-direction: column; padding: 24px; gap: 0; }
+      .nav-links a { padding: 14px 0; border-bottom: 1px solid var(--line); }
+      .nav-links.active { display: flex; }
+      .menu-btn { display: block; }
+    }
+    @media (max-width: 600px) {
+      .footer-grid { grid-template-columns: 1fr; gap: 24px; }
+      .contact-form { padding: 32px 24px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="blob blob-1"></div>
+  <div class="blob blob-2"></div>
+  <div class="blob blob-3"></div>
+  <nav class="navbar">
+    <div class="nav-inner">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">DS</span>DocSwallow</a>
+      <div class="nav-links" id="navLinks">
+        <a href="pricing.html">Pricing</a>
+        <a href="features.html">Features</a>
+        <a href="about.html">About</a>
+      </div>
+      <div class="nav-actions">
+        <button class="nav-ghost" id="menuBtn" aria-label="Toggle menu">☰</button>
+        <a href="login.html" class="nav-primary">Get started</a>
+      </div>
+    </div>
+  </nav>
+
+  <section class="section">
+    <div class="section-head">
+      <span class="section-eyebrow">Get in touch</span>
+      <h2>Have questions?</h2>
+      <p class="lead">We'd love to hear from you. Whether you're interested in team plans, need help getting started, or just want to say hello.</p>
+    </div>
+
+    <div class="contact-grid">
+      <div class="contact-form">
+        <form id="contactForm" novalidate>
+          <div class="form-group">
+            <label for="contactName">Name</label>
+            <input id="contactName" type="text" required placeholder="Your name">
+          </div>
+          <div class="form-group">
+            <label for="contactEmail">Email</label>
+            <input id="contactEmail" type="email" required placeholder="you@example.com">
+          </div>
+          <div class="form-group">
+            <label for="contactSubject">Subject</label>
+            <select id="contactSubject" required>
+              <option value="">Select a topic</option>
+              <option value="general">General question</option>
+              <li><option value="pricing">Pricing & plans</option></li>
+              <li><option value="support">Technical support</option>
+              <li><option value="enterprise">Enterprise / team</option></li>
+              <li><option value="feedback">Feedback</option></li>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="contactMessage">Message</label>
+            <textarea id="contactMessage" required placeholder="How can we help?"></textarea>
+          </div>
+          <button class="btn-primary" type="submit">Send message</button>
+        </form>
+        <div id="contactSuccess" class="success-msg hidden">
+          <strong>Thanks!</strong> Your message has been sent. We'll get back to you soon.
+        </div>
+      </div>
+      <div class="contact-info">
+        <h3>Reach us</h3>
+        <p>Whether you have questions about pricing, need help with your library, or want to discuss a custom enterprise setup — drop us a line.</p>
+        <div class="contact-detail">
+          <div class="contact-icon" aria-hidden="true">✉️</div>
+          <div>
+            <h4>Email</h4>
+            <span>hello@docswallow.example</span>
+          </div>
+        </div>
+        <div class="contact-detail">
+          <div class="contact-icon" aria-hidden="true">🐙</div>
+          <div>
+            <h4>GitHub</h4>
+            <span>Open issues & PRs</span>
+          </div>
+        </div>
+        <div class="contact-detail">
+          <div class="contact-icon" aria-hidden="true">📚</div>
+          <div>
+            <h4>Documentation</h4>
+            <span>Help center & guides</span>
+          </div>
+        </div>
+        <div class="contact-detail">
+          <div class="contact-icon" aria-hidden="true">🕒</div>
+          <div>
+            <h4>Response time</h4>
+            <span>Usually within 1 business day</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <div class="brand-mark" aria-hidden="true">DS</div>
+        DocSwallow
+      </div>
+      <p class="footer-p">Your private research library. Collect, search, review, and cite — all in one place.</p>
+      <div class="footer-col">
+        <h4>Product</h4>
+        <ul>
+          <li><a href="pricing.html">Pricing</a></li>
+          <li><a href="features.html">Features</a></li>
+          <li><a href="app.html">Open App</a></li>
+          <li><a href="login.html">Login</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Company</h4>
+        <ul>
+          <li><a href="about.html">About us</a></li>
+          <li><a href="#">Privacy</a></li>
+          <li><a href="#">Security</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Legal</h4>
+        <ul>
+          <li><a href="#">Terms of Service</a></li>
+          <li><a href="#">Privacy Policy</a></li>
+          <li><a href="#">Cookie Policy</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 DocSwallow. All rights reserved.</span>
+      <span style="display:flex; gap:16px;">
+        <a href="#" style="color:var(--muted);">Twitter</a>
+        <a href="#" style="color:var(--muted);">GitHub</a>
+        <a href="#" style="color:var(--muted);">Email</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    const menuBtn = document.getElementById('menuBtn');
+    const navLinks = document.getElementById('navLinks');
+    menuBtn.addEventListener('click', () => { navLinks.classList.toggle('active'); });
+    navLinks.querySelectorAll('a').forEach(a => { a.addEventListener('click', () => navLinks.classList.remove('active')); });
+
+    const form = document.getElementById('contactForm');
+    const success = document.getElementById('contactSuccess');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      form.reset();
+      success.classList.remove('hidden');
+      setTimeout(() => success.classList.add('hidden'), 5000);
+    });
+  </script>
+</body>
+</html>

@@ -580,6 +580,7 @@ def _tenant_build_service():
         database_url=f"sqlite:///{tenant_dir / f'{tenant_id}.db'}",
         scan_uploads=os.environ.get("DOCSWALLOW_SCAN_UPLOADS", "0") in ("1", "true"),
         default_retention_days=int(os.environ.get("DOCSWALLOW_DEFAULT_RETENTION_DAYS", "90")),
+        inbox_path=str(tenant_dir / "inbox"),
     )
     sess = SASession(g.tenant_db)
     g.docswallow_session = sess

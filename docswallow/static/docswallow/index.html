@@ -3,396 +3,472 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f3f6f8">
-  <title>DocSwallow — Source library</title>
+  <meta name="theme-color" content="#0f766e">
+  <title>DocSwallow — Your research library, made simple</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
+    /* ===== Design tokens ===== */
     :root {
       color-scheme: light;
-      --canvas: #f3f6f8;
-      --paper: #fff;
-      --ink: #152934;
-      --muted: #51656f;
-      --line: #dce5e9;
-      --teal: #075f59;
-      --mint: #e4f3ef;
-      --warm: #fff1dd;
-      --danger: #a23227;
+      --canvas: #f8fafc;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --teal: #0f766e;
+      --teal-hover: #0d6a63;
+      --teal-light: #eefaff;
+      --mint: #d1fae5;
+      --warm: #fdf2dc;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
       --radius: 16px;
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 14px;
+      --shadow: 0 20px 40px -10px rgba(15, 23, 42, 0.08), 0 4px 12px -4px rgba(15, 23, 42, 0.04);
+      --shadow-card: 0 8px 24px -6px rgba(15, 23, 42, 0.05);
+      --gradient: linear-gradient(135deg, #0f766e 0%, #14b8a6 100%);
+      font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 16px;
     }
     @media (prefers-color-scheme: dark) {
       :root:not([data-theme="light"]) {
         color-scheme: dark;
-        --canvas: #0f1a21;
-        --paper: #142936;
-        --ink: #e8f0f4;
-        --muted: #8aa0ad;
-        --line: #1e3542;
-        --teal: #4fd8c8;
-        --mint: #0a3d38;
-        --warm: #3d2a0f;
-        --danger: #e87a70;
+        --canvas: #020617;
+        --paper: #0b1220;
+        --ink: #f1f5f9;
+        --muted: #94a3b8;
+        --line: #1e293b;
+        --teal: #2dd4bf;
+        --teal-hover: #22c55e;
+        --teal-light: #064e3b;
+        --mint: #065f46;
+        --warm: #451a03;
+        --danger: #f87171;
+        --danger-bg: #450a0a;
+        --shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.4);
+        --shadow-card: 0 8px 24px -4px rgba(0, 0, 0, 0.25);
       }
     }
     [data-theme="dark"] {
       color-scheme: dark;
-      --canvas: #0f1a21;
-      --paper: #142936;
-      --ink: #e8f0f4;
-      --muted: #8aa0ad;
-      --line: #1e3542;
-      --teal: #4fd8c8;
-      --mint: #0a3d38;
-      --warm: #3d2a0f;
-      --danger: #e87a70;
+      --canvas: #020617;
+      --paper: #0b1220;
+      --ink: #f1f5f9;
+      --muted: #94a3b8;
+      --line: #1e293b;
+      --teal: #2dd4bf;
+      --teal-hover: #22c55e;
+      --teal-light: #064e3b;
+      --mint: #065f46;
+      --warm: #451a03;
+      --danger: #f87171;
+      --danger-bg: #450a0a;
     }
     [data-theme="light"] {
       color-scheme: light;
-      --canvas: #f3f6f8;
-      --paper: #fff;
-      --ink: #152934;
-      --muted: #51656f;
-      --line: #dce5e9;
-      --teal: #075f59;
-      --mint: #e4f3ef;
-      --warm: #fff1dd;
-      --danger: #a23227;
+      --canvas: #f8fafc;
+      --paper: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --teal: #0f766e;
+      --teal-hover: #0d6a63;
+      --teal-light: #eefaff;
+      --mint: #d1fae5;
+      --warm: #fdf2dc;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
     }
+
     *, *::before, *::after { box-sizing: border-box; }
-    body { margin: 0; color: var(--ink); background: var(--canvas); line-height: 1.5; }
-    button, input, select { font: inherit; }
-    button, summary { cursor: pointer; }
-    a { color: var(--teal); text-underline-offset: 3px; }
-    :focus-visible { outline: 3px solid #488ae7; outline-offset: 3px; }
-    input[type="checkbox"] { accent-color: var(--teal); width: 16px; height: 16px; margin: 0; }
-    button:disabled { cursor: default; opacity: .55; }
-    h1, h2, h3, p { margin: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--canvas);
+      line-height: 1.6;
+      font-feature-settings: "cv01" 1, "cv02" 1, "ss01" 1;
+      overflow-x: hidden;
+    }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    a { color: var(--teal); text-decoration: none; }
+    :focus-visible { outline: 3px solid #818cf8; outline-offset: 3px; border-radius: 6px; }
+    input[type="checkbox"] { accent-color: var(--teal); width: 17px; height: 17px; }
+    button:disabled { cursor: default; opacity: 0.55; }
+    h1, h2, h3, h4, p { margin: 0; }
+    h2 { font-size: 2.25rem; font-weight: 800; letter-spacing: -0.04em; line-height: 1.15; }
+    h3 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
+    h4 { font-size: 1.125rem; font-weight: 600; letter-spacing: -0.01em; }
+    .lead { font-size: 1.25rem; color: var(--muted); line-height: 1.7; max-width: 64ch; }
     [hidden], .hidden { display: none !important; }
-    .topbar { background: #142d39; color: #fff; }
-    .topbar-inner, .content { width: min(1380px, 100%); margin: 0 auto; padding-inline: clamp(16px, 4vw, 52px); }
-    .topbar-inner { display: flex; align-items: center; justify-content: space-between; min-height: 70px; gap: 15px; }
-    .brand { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 750; letter-spacing: -.03em; }
-    .brand-mark { min-width: 34px; min-height: 34px; border: 1px solid #64a89d; border-radius: 10px; display: grid; place-items: center; color: #c4f6e8; font-size: 20px; }
-    .local-state { color: #daf1eb; font-size: 12px; display: flex; align-items: center; gap: 8px; }
-    .local-state::before { content: ""; width: 7px; height: 7px; background: #77d2ab; border-radius: 50%; }
-    #themeToggle { background: transparent; border: 1px solid rgba(255,255,255,0.2); border-radius: 8px; padding: 6px 10px; color: #fff; font-size: 16px; line-height: 1; }
-    #themeToggle:hover { background: rgba(255,255,255,0.1); }
-    .upload-actions.drag-over { outline: 2px dashed var(--teal); outline-offset: 4px; border-radius: 12px; }
-    .content { padding-block: clamp(20px, 4vw, 50px) 55px; }
-    .welcome { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: end; gap: 18px; margin-bottom: 22px; }
-    h1 { font-size: clamp(28px, 5vw, 42px); letter-spacing: -.055em; line-height: 1.12; margin-bottom: 7px; }
-    .intro, .panel-head p { color: var(--muted); }
-    .upload-actions { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
-    .upload-actions label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
-    .upload-actions select { min-width: 170px; font-size: 14px; }
-    .primary, .secondary { border: 1px solid transparent; border-radius: 9px; padding: 9px 14px; min-height: 42px; font-weight: 670; }
-    .primary { background: var(--teal); color: #fff; }
-    .primary:hover:not(:disabled) { background: #074c47; }
-    .secondary { background: #fff; color: var(--ink); border-color: var(--line); }
-    .secondary:hover:not(:disabled) { background: #eef5f6; border-color: #b0c9cf; }
-    .danger { color: var(--danger); }
-    input[type="search"], select, .dialog-input { color: var(--ink); background: #fff; border: 1px solid #bdcdd3; border-radius: 9px; min-height: 42px; padding: 8px 11px; }
-    .navigation { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; border-bottom: 1px solid #d4e0e5; margin-bottom: 21px; }
-    .navigation button { border: 0; border-bottom: 3px solid transparent; border-radius: 9px 9px 0 0; background: transparent; color: var(--muted); font-weight: 650; padding: 12px 16px 10px; min-height: 44px; }
-    .navigation button:hover { color: var(--ink); background: #eaf0f3; }
-    .navigation button[aria-current="page"] { border-bottom-color: var(--teal); background: var(--mint); color: var(--teal); }
-    .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(285px, 345px); gap: 19px; align-items: start; }
-    .workspace, .right-stack { min-width: 0; display: grid; gap: 14px; }
-    .card { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 2px 7px #122e3910; }
-    .card-head, .panel-head { padding: 19px 20px 13px; }
-    .card-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
-    .panel-head h2, .card-title { font-size: 18px; letter-spacing: -.025em; font-weight: 730; }
-    .panel-head p, .card-subtitle { font-size: 13px; color: var(--muted); margin-top: 4px; }
-    .notice { background: var(--mint); color: #254f47; border: 1px solid #c5ded5; border-radius: 9px; padding: 10px 13px; margin: 0 0 12px; overflow-wrap: anywhere; }
-    .stats { display: flex; flex-wrap: wrap; gap: 9px 25px; margin: 2px 0 16px; }
-    .stat { display: flex; align-items: baseline; gap: 6px; color: var(--muted); font-size: 12px; }
-    .stat strong { font-variant-numeric: tabular-nums; font-size: 19px; color: var(--ink); }
-    .library-views { display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; background: #edf3f5; border-radius: 9px; }
-    .library-views button { border: 1px solid transparent; border-radius: 7px; background: transparent; padding: 6px 9px; color: var(--muted); }
-    .library-views button[aria-pressed="true"] { background: white; color: var(--ink); border-color: var(--line); font-weight: 660; }
-    .doc-controls, .online-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .doc-controls { padding: 1px 20px 15px; }
-    .online-controls { margin: 12px 0; }
-    .doc-controls input, .online-controls input[type="search"] { flex: 1 1 170px; min-width: 0; }
-    .doc-controls select { max-width: 180px; }
-    .online-controls label, .inline-option { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
-    .table-scroll { overflow: auto; border-radius: 0 0 var(--radius) var(--radius); }
-    .doc-table { width: 100%; min-width: 540px; border-collapse: collapse; text-align: left; }
-    .doc-table th { background: #f1f5f7; color: var(--muted); font-size: 12px; font-weight: 650; white-space: nowrap; }
-    .doc-table th, .doc-table td { padding: 11px 12px; border-top: 1px solid var(--line); }
-    .doc-table th:first-child, .doc-table td:first-child { padding-left: 20px; }
-    .doc-table td { font-size: 13px; }
-    .doc-row { cursor: pointer; }
-    .doc-row:hover, .doc-row.selected { background: #eef7f4; }
-    .doc-name { padding: 0; border: 0; background: transparent; color: var(--ink); font-weight: 690; text-align: left; overflow-wrap: anywhere; }
-    .doc-name:hover { color: var(--teal); text-decoration: underline; }
-    .doc-meta, .detail-meta, .review-note, .how-note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-    .doc-meta, .review-note, .how-note { margin-top: 5px; }
-    .collection-tag { color: var(--muted); }
-    .status { display: inline-block; border-radius: 20px; padding: 4px 8px; white-space: nowrap; font-size: 11px; font-weight: 700; }
-    .status.review, .status.partial { background: var(--warm); color: #815019; }
-    .status.ready { background: var(--mint); color: var(--teal); }
-    .detail-body, .online-body { padding: 0 20px 20px; }
-    .detail { min-height: 130px; }
-    .detail-title { font-size: 17px; overflow-wrap: anywhere; }
-    .detail-status, .detail-meta { margin-top: 8px; }
-    .detail-empty, .empty { color: var(--muted); padding: 20px; font-size: 13px; }
-    .detail-empty { padding-top: 0; }
-    .detail-icon { display: none; }
-    .source-box, .coverage { border-radius: 9px; background: #eff6f5; padding: 11px 12px; margin: 12px 0; overflow-wrap: anywhere; }
-    .source-label, .coverage-head { font-size: 12px; font-weight: 720; color: var(--teal); margin-bottom: 5px; }
-    .coverage-head { display: flex; justify-content: space-between; gap: 8px; }
-    .coverage small { display: block; color: var(--muted); margin-top: 7px; }
-    .bar { background: #dce9e6; border-radius: 99px; height: 5px; overflow: hidden; }
-    .bar i { display: block; height: 100%; background: #318b74; }
-    .source-text { margin: 13px 0; overflow-wrap: anywhere; }
-    .source-text summary { font-weight: 650; }
-    .source-text pre { white-space: pre-wrap; overflow: auto; max-height: 260px; padding: 10px; background: #eff4f6; border-radius: 9px; }
-    .source-text p { margin-block: 5px; }
-    .review-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-    .review-actions button { flex: 1 1 auto; }
-    .mini-card { padding: 16px; }
-    .mini-head { font-weight: 730; margin-bottom: 8px; }
-    .collection-row { display: flex; justify-content: space-between; gap: 8px; padding-top: 8px; color: var(--muted); }
-    .collection-name { display: flex; align-items: center; gap: 6px; }
-    .collection-color { width: 7px; height: 7px; border-radius: 50%; }
-    .online-links { display: flex; gap: 6px 12px; flex-wrap: wrap; font-size: 13px; margin-block: 12px; }
-    .online-result { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-block: 10px; }
-    .online-result-actions { display: flex; gap: 5px; }
-    .online-result-body { flex: 1; min-width: 120px; overflow-wrap: anywhere; }
-    .online-message { margin-block: 10px; color: var(--muted); }
-    .passage-card { border-top: 1px solid var(--line); padding: 13px 0; overflow-wrap: anywhere; }
-    .passage-card blockquote { margin: 8px 0; white-space: pre-wrap; }
-    .passage-card button { margin-top: 9px; }
-    .review-item { display: flex; gap: 8px; align-items: center; padding: 8px 0; cursor: pointer; }
-    .review-mark { color: #8f5415; background: var(--warm); border-radius: 7px; padding: 3px 8px; }
-    .review-info { display: grid; min-width: 0; }
-    .review-info strong { overflow-wrap: anywhere; }
-    .review-info span { color: var(--muted); font-size: 12px; }
-    .footer { font-size: 12px; color: var(--muted); margin-top: 25px; }
-    .footer p { margin: 6px 0; }
-    .toast { position: fixed; inset: auto 12px 18px auto; max-width: min(410px, calc(100vw - 24px)); z-index: 10; padding: 13px 16px; background: #183643; border-radius: 10px; color: #fff; box-shadow: 0 4px 18px #19343d30; opacity: 0; pointer-events: none; }
-    .toast.show { opacity: 1; }
-    dialog { width: min(420px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; color: var(--ink); box-shadow: 0 12px 45px #19343d40; }
-    dialog::backdrop { background: #0a202a70; }
-    dialog p, .dialog-input { margin-block: 9px; }
-    .dialog-input { display: block; width: 100%; }
-    dialog footer { display: flex; justify-content: end; gap: 7px; }
-    @media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
-    @media (max-width: 540px) {
-      .navigation button { flex: 1 1 calc(50% - 5px); padding-inline: 9px; }
-      .upload-actions { width: 100%; }
-      .upload-actions label { flex: 1 1 140px; }
-      .upload-actions button { flex: 1 1 auto; }
-      .card-head, .panel-head { padding-inline: 14px; flex-wrap: wrap; }
-      .doc-controls, .detail-body, .online-body { padding-inline: 14px; }
-      .online-controls select { max-width: 100%; }
+
+    /* ===== Decorative elements ===== */
+    .blob {
+      position: fixed;
+      z-index: -1;
+      border-radius: 50%;
+      filter: blur(80px);
+      opacity: 0.12;
+      animation: float 14s ease-in-out infinite;
+    }
+    .blob-1 {
+      top: -10%;
+      left: -8%;
+      width: 700px; height: 700px;
+      background: var(--teal);
+    }
+    .blob-2 {
+      bottom: -12%;
+      right: -8%;
+      width: 600px; height: 600px;
+      background: #14b8a6;
+      animation-delay: -5s;
+    }
+    .blob-3 {
+      top: 35%;
+      left: 45%;
+      width: 500px; height: 500px;
+      background: #0ea5e9;
+      opacity: 0.06;
+      animation-delay: -9s;
+    }
+    @keyframes float {
+      0%, 100% { transform: translate(0, 0) scale(1); }
+      33% { transform: translate(40px, -60px) scale(1.1); }
+      66% { transform: translate(-30px, 50px) scale(0.9); }
+    }
+
+    /* ===== Navbar ===== */
+    .navbar {
+      background: color-mix(in srgb, var(--paper) 90%, transparent);
+      border-bottom: 1px solid var(--line);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      backdrop-filter: blur(12px);
+    }
+    .nav-inner { max-width: 1280px; margin: 0 auto; padding: 0 clamp(18px, 4vw, 48px); height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 1.125rem; font-weight: 800; letter-spacing: -0.04em; color: var(--ink); white-space: nowrap; }
+    .brand-mark {
+      width: 34px; height: 34px;
+      border-radius: 10px;
+      background: var(--gradient);
+      display: grid; place-items: center;
+      color: #fff; font-size: 18px; font-weight: 900;
+      box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--teal) 40%, transparent);
+    }
+    .nav-links { display: flex; align-items: center; gap: 28px; font-size: 0.95rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
+    .nav-links a:hover { color: var(--teal); }
+    .nav-actions { display: flex; align-items: center; gap: 12px; }
+    .nav-ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); border-radius: 10px; padding: 8px 18px; font-weight: 600; font-size: 0.9rem; }
+    .nav-ghost:hover { background: #f8fafc; }
+    .nav-primary { background: var(--teal); color: #fff; border: none; border-radius: 10px; padding: 10px 20px; font-weight: 700; font-size: 0.9rem; box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--teal) 35%, transparent); }
+    .nav-primary:hover { background: var(--teal-hover); transform: translateY(-1px); }
+    .menu-btn { display: none; background: none; border: none; font-size: 1.5rem; color: var(--ink); }
+
+    /* ===== Hero ===== */
+    .hero { padding: clamp(60px, 8vw, 100px) clamp(18px, 4vw, 48px) clamp(40px, 6vw, 80px); max-width: 1280px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: clamp(32px, 6vw, 64px); align-items: center; }
+    .hero-content { min-width: 0; }
+    .hero-eyebrow { display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; font-weight: 700; color: var(--teal); text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 16px; padding: 6px 12px; background: var(--teal-light); border-radius: 30px; border: 1px solid color-mix(in srgb, var(--teal) 20%, transparent); fit-content:; width: fit-content; }
+    .hero h1 { font-size: clamp(2.5rem, 5vw, 3.75rem); line-height: 1.05; margin-bottom: 20px; letter-spacing: -0.04em; }
+    .hero h1 .accent { background: var(--gradient); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
+    .hero p.lead { margin-bottom: 28px; }
+    .hero-stats { display: flex; gap: 24px; margin-top: 32px; flex-wrap: wrap; }
+    .stat { display: flex; flex-direction: column; gap: 4px; }
+    .stat strong { font-size: 1.875rem; font-weight: 800; color: var(--ink); }
+    .stat span { font-size: 0.85rem; color: var(--muted); }
+    .hero-visual { display: flex; justify-content: center; align-items: center; }
+    .hero-card { background: var(--paper); border: 1px solid var(--line); border-radius: 24px; padding: 32px; box-shadow: var(--shadow-card); max-width: 380px; position: relative; overflow: hidden; }
+    .hero-card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; background: var(--gradient); }
+    .hero-card h4 { margin-bottom: 12px; font-size: 1rem; color: var(--teal); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; }
+    .hero-card p { font-size: 0.9rem; color: var(--muted); margin-bottom: 20px; line-height: 1.6; }
+    .feature-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 0.85rem; color: var(--ink); }
+    .feature-row::before { content: "✓"; color: #10b981; font-weight: 700; width: 18px; text-align: center; }
+    .hero-actions { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 24px; }
+    .btn-primary { background: var(--teal); color: #fff; border: none; border-radius: 12px; padding: 14px 26px; font-weight: 700; font-size: 1rem; box-shadow: 0 4px 14px -2px color-mix(in srgb, var(--teal) 35%, transparent); transition: all 150ms ease; }
+    .btn-primary:hover { background: var(--teal-hover); transform: translateY(-2px); box-shadow: 0 8px 20px -3px color-mix(in srgb, var(--teal) 40%, transparent); }
+    .btn-outline { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 14px 26px; font-weight: 600; font-size: 1rem; transition: all 150ms ease; }
+    .btn-outline:hover { background: #f8fafc; border-color: #cbd5e1; }
+
+    /* ===== Features grid ===== */
+    .section { padding: clamp(50px, 6vw, 100px) clamp(18px, 4vw, 48px); max-width: 1280px; margin: 0 auto; }
+    .section-head { text-align: center; max-width: 60ch; margin: 0 auto 48px; }
+    .section-eyebrow { font-size: 0.85rem; font-weight: 700; color: var(--teal); text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 12px; display: block; }
+    .section-head h2 { margin-bottom: 16px; }
+    .features-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+    .feature-card { background: var(--paper); border: 1px solid var(--line); border-radius: 20px; padding: 32px 28px; transition: all 200ms ease; display: flex; flex-direction: column; gap: 20px; }
+    .feature-card:hover { transform: translateY(-4px); box-shadow: var(--shadow); border-color: color-mix(in srgb, var(--teal) 30%, transparent); }
+    .feature-icon { width: 48px; height: 48px; border-radius: 14px; background: var(--teal-light); color: var(--teal); display: grid; place-items: center; font-size: 1.5rem; box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--teal) 25%, transparent); }
+    .feature-card h3 { margin-bottom: 8px; }
+    .feature-card p { color: var(--muted); font-size: 0.95rem; line-height: 1.7; }
+
+    /* ===== Testimonials ===== */
+    .testimonials { background: var(--paper); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+    .testimonial-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+    .testimonial { background: #f8fafc; border: 1px solid var(--line); border-radius: 20px; padding: 32px 28px; display: flex; flex-direction: column; gap: 18px; }
+    .quote { font-size: 1rem; color: var(--ink); line-height: 1.7; font-style: italic; }
+    .author { display: flex; align-items: center; gap: 12px; margin-top: auto; }
+    .avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--line); display: grid; place-items: center; font-weight: 700; font-size: 0.9rem; color: var(--teal); }
+    .author-info h4 { font-size: 0.95rem; color: var(--ink); }
+    .author-info span { font-size: 0.85rem; color: var(--muted); }
+
+    /* ===== Pricing ===== */
+    .pricing-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; max-width: 960px; margin: 0 auto; }
+    .plan-card { background: var(--paper); border: 2px solid var(--line); border-radius: 24px; padding: 40px 32px; display: flex; flex-direction: column; gap: 24px; position: relative; transition: all 200ms ease; }
+    .plan-card:hover { transform: translateY(-6px); box-shadow: var(--shadow); border-color: var(--teal); }
+    .plan-card.popular { border-color: var(--teal); background: var(--teal-light); z-index: 2; }
+    .popular-badge { position: absolute; top: -14px; left: 50%; transform: translateX(-50%); background: var(--teal); color: #fff; font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; padding: 4px 16px; border-radius: 30px; box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--teal) 40%, transparent); }
+    .plan-head h3 { margin-bottom: 6px; }
+    .plan-head p { color: var(--muted); font-size: 0.9rem; margin-bottom: 4px; }
+    .price { font-size: 2.5rem; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); margin-bottom: 4px; }
+    .price span { font-size: 1rem; font-weight: 400; color: var(--muted); }
+    .plan-features { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; color: var(--muted); font-size: 0.9rem; }
+    .plan-features li { display: flex; align-items: flex-start; gap: 10px; }
+    .plan-features li::before { content: "✓"; color: #10b981; font-weight: 800; flex-shrink: 0; }
+    .plan-features li.feature-off { color: #cbd5e1; text-decoration: line-through; }
+    .plan-features li.feature-off::before { content: "✗"; color: #cbd5e1; }
+
+    /* ===== CTA ===== */
+    .cta { background: var(--gradient); border-radius: 28px; padding: 60px 32px; text-align: center; color: #fff; margin: 0 auto; max-width: 1000px; }
+    .cta h2 { color: #fff; margin-bottom: 16px; }
+    .cta p { color: color-mix(in srgb, #fff 85%); font-size: 1.1rem; margin-bottom: 32px; max-width: 56ch; margin-left: auto; margin-right: auto; }
+    .cta-actions { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+    .btn-white { background: #fff; color: var(--teal); border: none; border-radius: 12px; padding: 14px 28px; font-weight: 700; font-size: 1rem; box-shadow: 0 4px 14px -2px rgba(0,0,0,0.15); }
+    .btn-white:hover { background: #f8fafc; transform: translateY(-2px); }
+
+    /* ===== Footer ===== */
+    footer { border-top: 1px solid var(--line); background: var(--paper); padding: 56px clamp(18px, 4vw, 48px) 32px; margin-top: 40px; }
+    .footer-grid { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 32px; max-width: 1280px; margin: 0 auto 40px; }
+    .footer-brand { display: flex; align-items: center; gap: 10px; font-size: 1.125rem; font-weight: 800; color: var(--ink); margin-bottom: 16px; }
+    .footer-p { color: var(--muted); font-size: 0.9rem; line-height: 1.7; max-width: 34ch; }
+    .footer-col h4 { color: var(--ink); margin-bottom: 16px; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 700; }
+    .footer-col ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    .footer-col a { color: var(--muted); font-size: 0.9rem; }
+    .footer-col a:hover { color: var(--teal); }
+    .footer-bottom { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; border-top: 1px solid var(--line); padding-top: 24px; font-size: 0.8rem; color: var(--muted); max-width: 1280px; margin: 0 auto; }
+
+    /* ===== Responsive ===== */
+    @media (max-width: 900px) {
+      .features-grid, .testimonial-grid, .pricing-grid { grid-template-columns: repeat(2, 1fr); }
+      .hero { grid-template-columns: 1fr; gap: 32px; text-align: center; }
+      .hero-actions { justify-content: center; }
+      .hero-stats { justify-content: center; }
+      .hero-card { max-width: 100%; }
+      .nav-links { display: none; position: absolute; top: 72px; left: 0; right: 0; background: var(--paper); border-bottom: 1px solid var(--line); flex-direction: column; padding: 24px; gap: 0; }
+      .nav-links a { padding: 14px 0; border-bottom: 1px solid var(--line); }
+      .nav-links.active { display: flex; }
+      .menu-btn { display: block; }
+    }
+    @media (max-width: 600px) {
+      .features-grid, .testimonial-grid, .pricing-grid { grid-template-columns: 1fr; }
+      .footer-grid { grid-template-columns: 1fr 1fr; gap: 24px; }
+      .hero-actions { flex-direction: column; align-items: stretch; }
+      .hero-actions button { width: 100%; }
     }
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <span class="brand"><span class="brand-mark" aria-hidden="true">▤</span>DocSwallow</span>
-      <span class="local-state">Local workspace</span>
-      <button class="secondary" id="themeToggle" type="button" aria-label="Toggle dark mode" title="Toggle dark mode (Ctrl+Shift+D)">
-        <span id="themeIcon" aria-hidden="true">◑</span>
-      </button>
+  <div class="blob blob-1"></div>
+  <div class="blob blob-2"></div>
+  <div class="blob blob-3"></div>
+  <div class="notice" style="margin: 0 auto 24px auto; max-width: 1320px;">
+    <span style="font-size: 20px;">🐋</span>
+    <div>
+      <strong>[DEMO / SYNTHETIC ONLY]</strong>
+      <p style="margin: 3px 0 0; font-size: 12.5px; opacity: 0.9;">Static prototype with synthetic data. No real backend connected. Not for clinical or production use.</p>
     </div>
-  </header>
-  <div class="notice" style="margin: 12px auto; max-width: 1380px; padding: 12px 16px; background: #fff3cd; border: 1px solid #ffc107; border-radius: 8px; color: #664d03;">
-    <strong>[DEMO / SYNTHETIC ONLY]</strong> This is a static prototype interface with synthetic sample data across three collections (Clinical research, Platform governance, General library). No real backend is connected. All content is unreviewed and partial. Do not use for clinical or production purposes.
   </div>
-  <main class="content">
-    <header class="welcome">
-      <div><h1>Source library</h1><p class="intro">Collect, search and review your reference material.</p></div>
-      <div class="upload-actions">
-        <label for="uploadCollection">Add to collection<select id="uploadCollection"></select></label>
-        <button class="primary" id="uploadBtn" type="button">Add files</button>
+  <nav class="navbar">
+    <div class="nav-inner">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true">DS</span>DocSwallow</a>
+      <div class="nav-links" id="navLinks">
+        <a href="#features">Features</a>
+        <a href="pricing.html">Pricing</a>
+        <a href="about.html">About</a>
+        <a href="contact.html">Contact</a>
       </div>
-    </header>
-    <nav class="navigation" aria-label="Workspace">
-      <button type="button" data-workspace="library" aria-current="page">Library</button>
-      <button type="button" data-workspace="passages">Find passages</button>
-      <button type="button" data-workspace="online">Search online</button>
-      <button type="button" data-workspace="inbox">Local inbox</button>
-      <a href="/connector_admin.html" class="secondary" style="margin-left: auto; text-decoration: none; padding: 12px 16px 10px; min-height: 44px;">Connector Admin</a>
-    </nav>
-    <div id="uploadFeedback" class="notice hidden" role="status"></div>
-    <div class="grid">
-      <div class="workspace">
-        <section class="workspace-panel" data-panel="library">
-          <div class="stats" aria-label="Library summary">
-            <span class="stat"><strong id="stat-docs">0</strong> shown</span>
-            <span class="stat"><strong id="stat-review">0</strong> need review</span>
-            <span class="stat"><strong id="stat-gaps">0</strong> partial</span>
-            <span class="stat"><strong id="stat-collections">0</strong> collections</span>
-          </div>
-          <div class="card">
-            <div class="card-head">
-              <div><h2 class="card-title" id="tableTitle">Documents</h2><p class="card-subtitle" id="tableSubtitle">Select a source to inspect its text and coverage.</p></div>
-              <nav class="library-views" aria-label="Library view">
-                <button type="button" data-view="all" aria-pressed="true">All</button>
-                <button type="button" data-view="review" aria-pressed="false">Needs review</button>
-              </nav>
-            </div>
-            <div class="doc-controls">
-              <input id="searchInput" type="search" placeholder="Filter documents" aria-label="Filter documents by title or source text">
-              <select id="collectionFilter" aria-label="Filter by collection"><option value="all">All collections</option></select>
-              <select id="statusFilter" aria-label="Filter by review status"><option value="all">All statuses</option><option value="review">Needs review</option><option value="ready">Source checked</option><option value="partial">Partial coverage</option></select>
-              <select id="extensionFilter" aria-label="Filter by file type"><option value="">All file types</option><option value=".pdf">PDF</option><option value=".txt">Text</option><option value=".md">Markdown</option></select>
-              <input id="yearFrom" type="number" placeholder="Year from" min="1900" max="2099" style="width:80px" aria-label="Filter from year">
-              <input id="yearTo" type="number" placeholder="Year to" min="1900" max="2099" style="width:80px" aria-label="Filter to year">
-            </div>
-            <div class="table-scroll">
-              <table class="doc-table"><thead><tr><th>Document</th><th>Collection</th><th>Review</th><th>Text coverage</th></tr></thead><tbody id="docRows"></tbody></table>
-              <div class="empty hidden" id="emptyRows">No matching documents. Try changing the filters or adding a file.</div>
-            </div>
-            <nav id="docPagination" class="doc-pagination" aria-label="Document pagination" style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 20px; flex-wrap: wrap;">
-              <button class="secondary" type="button" id="pagePrev" disabled aria-label="Previous page">‹ Prev</button>
-              <span id="pageInfo" class="detail-meta" style="min-width: 100px; text-align: center;"></span>
-              <button class="secondary" type="button" id="pageNext" disabled aria-label="Next page">Next ›</button>
-              <select id="pageSize" aria-label="Results per page" style="margin-left: 16px;">
-                <option value="25">25 per page</option>
-                <option value="50" selected>50 per page</option>
-                <option value="100">100 per page</option>
-                <option value="200">200 per page</option>
-              </select>
-            </nav>
-          </div>
-        </section>
-        <section id="passageLibrary" class="card workspace-panel online-library" data-panel="passages" hidden>
-          <header class="panel-head"><h2>Find passages</h2><p>Search captured text and compare excerpts with their sources.</p></header>
-          <div class="online-body">
-            <form id="passageForm">
-              <div class="online-controls">
-                <input id="passageQuery" type="search" maxlength="200" required placeholder="Enter a topic or phrase" aria-label="Passage search topic">
-                <select id="passageCollection" aria-label="Passage search collection"><option value="">All collections</option></select>
-                <button class="primary" type="submit">Find passages</button>
-              </div>
-              <label class="card-subtitle"><input id="passageOcr" type="checkbox"> Include unverified OCR</label>
-            </form>
-            <div class="online-message" id="passageStatus" role="status"></div>
-            <div id="passageResults"></div>
-          </div>
-                </section>
-        <section id="onlineLibrary" class="card workspace-panel online-library" data-panel="online" hidden>
-          <header class="panel-head"><h2>Search online</h2><p>Find biomedical papers and Australian public datasets.</p></header>
-          <div class="online-body">
-            <p class="card-subtitle">Your search terms go to the selected provider. Enter public topics only. Use the collection picker above to choose where to import. Dataset results open the publisher catalogue.</p>
-            <form id="onlineForm">
-              <div class="online-controls">
-                <select id="onlineSource" aria-label="Online catalogue">
-                  <option value="literature">Europe PMC · biomedical literature</option>
-                  <option value="australian-datasets">data.gov.au · Australian datasets</option>
-                </select>
-                <input id="onlineQuery" type="search" minlength="2" maxlength="200" required placeholder="Search a topic, e.g. rural health workforce" aria-label="Online search topic">
-                <button class="primary" type="submit">Search online</button>
-              </div>
-              <div class="online-controls" id="literatureOptions">
-                <label><input type="checkbox" id="onlineAustralia" checked> Australian topic or affiliation</label>
-                <label><input type="checkbox" id="onlineOpen" checked> Open access</label>
-                <select id="onlineSort" aria-label="Sort literature results"><option value="relevance">Relevance</option><option value="newest">Newest first</option></select>
-              </div>
-            </form>
-            <nav class="online-links" aria-label="Australian health sources">
-              <a href="https://www.aihw.gov.au/reports-data" target="_blank" rel="noopener noreferrer">AIHW reports and data</a>
-              <a href="https://www.abs.gov.au/statistics/health" target="_blank" rel="noopener noreferrer">ABS health statistics</a>
-              <a href="https://www.safetyandquality.gov.au/clinical-care-standards" target="_blank" rel="noopener noreferrer">Australian Clinical Care Standards</a>
-              <a href="https://www.nhmrc.gov.au/guidelines" target="_blank" rel="noopener noreferrer">NHMRC guidelines</a>
-              <a href="https://www.anzctr.org.au" target="_blank" rel="noopener noreferrer">ANZCTR trial registry</a>
-            </nav>
-            <div class="online-message" id="onlineStatus" role="status"></div>
-            <div class="online-message" id="onlineImportStatus" role="status"></div>
-            <div id="onlineResults"></div>
-            <button class="secondary hidden" id="onlineMore" type="button">More results</button>
-          </div>
-                </section>
-        <section id="inboxLibrary" class="card workspace-panel online-library" data-panel="inbox" hidden>
-          <header class="panel-head"><h2>Import from the local inbox</h2><p>Scan a local folder and choose which files to add.</p></header>
-          <div class="online-body">
-            <p class="card-subtitle">Place TXT, Markdown, or PDF files up to 2 MiB in the inbox folder. Choose the destination in the collection picker above, then scan and select files to import.</p>
-            <p class="detail-meta" id="inboxPath">Select Scan inbox to find the active folder.</p>
-            <form id="inboxForm">
-              <div class="online-controls">
-                <button class="secondary" id="scanInboxBtn" type="button">Scan inbox</button>
-                <button class="primary" id="importInboxBtn" type="submit" disabled>Import selected files</button>
-              </div>
-              <div class="online-message" id="inboxStatus" role="status"></div>
-              <div id="inboxFiles" role="group" aria-label="Inbox files"></div>
-            </form>
-            <div class="online-message" id="inboxImportStatus" role="status"></div>
-            <ul class="online-message hidden" id="inboxImportResults" aria-label="Inbox import outcomes"></ul>
-          </div>
-                </section>
+      <div class="nav-actions">
+        <button class="nav-ghost" id="menuBtn" aria-label="Toggle menu">☰</button>
+        <a href="login.html" class="nav-primary">Get started</a>
       </div>
-      <aside class="right-stack" aria-label="Source and collection details">
-        <section class="card detail" id="detailCard">
-          <div class="card-head"><h2 class="card-title">Source details</h2></div>
-          <div class="detail-empty">Select a document or open a passage citation to inspect its source.</div>
-          <div id="pdfViewer" class="hidden" style="width: 100%; height: 500px; border: 1px solid var(--line); border-radius: 9px; overflow: hidden;">
-            <div id="pdfToolbar" style="display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--canvas); border-bottom: 1px solid var(--line);">
-              <button class="secondary" type="button" id="pdfPrevPage" disabled aria-label="Previous page" title="Previous page">‹ Prev</button>
-              <span id="pdfPageInfo" class="detail-meta" style="min-width: 100px; text-align: center;"></span>
-              <button class="secondary" type="button" id="pdfNextPage" disabled aria-label="Next page" title="Next page">Next ›</button>
-              <select id="pdfZoom" aria-label="Zoom level" style="margin-left: 16px;">
-                <option value="0.5">50%</option>
-                <option value="0.75">75%</option>
-                <option value="1" selected>100%</option>
-                <option value="1.25">125%</option>
-                <option value="1.5">150%</option>
-                <option value="2">200%</option>
-              </select>
-              <a id="pdfDownload" class="secondary" style="margin-left: auto;" download>Download PDF</a>
-            </div>
-            <div id="pdfContainer" style="width: 100%; height: calc(100% - 50px); overflow: auto; background: #e0e0e0;">
-              <canvas id="pdfCanvas"></canvas>
-            </div>
-          </div>
-        </section>
-        <section class="card mini-card">
-          <div class="card-head" style="padding:0"><h2 class="mini-head">Collections</h2><button class="secondary" id="newCollectionBtn" type="button">Add</button></div>
-          <div id="collectionSummary"></div>
-          <div id="collectionExport" style="padding: 12px 16px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 6px;" class="hidden">
-            <button class="secondary" type="button" id="exportBibtex" disabled title="Export as BibTeX">BibTeX</button>
-            <button class="secondary" type="button" id="exportRis" disabled title="Export as RIS">RIS</button>
-            <button class="secondary" type="button" id="exportCsl" disabled title="Export as CSL-JSON">CSL</button>
-            <button class="secondary" type="button" id="exportZip" disabled title="Export collection as ZIP">ZIP</button>
-          </div>
-        </section>
-      </aside>
     </div>
-    <footer class="footer">
-      <details><summary>Prototype limits</summary><p>Local single-user app for synthetic or non-sensitive files. It provides no login, encryption at rest, clinical validation, or network deployment security. Keep the server on localhost.</p></details>
-    </footer>
-  </main>
-  <dialog id="addCollectionDialog" aria-labelledby="addCollectionTitle">
-    <form id="addCollectionForm">
-      <h2 id="addCollectionTitle">New collection</h2>
-      <label for="newCollectionName">Collection name</label>
-      <input id="newCollectionName" class="dialog-input" minlength="2" maxlength="80" required autofocus>
-      <p id="addCollectionStatus" role="status"></p>
-      <footer>
-        <button id="cancelCollectionBtn" class="secondary" type="button">Cancel</button>
-        <button id="confirmCollectionBtn" class="primary" type="submit">Create collection</button>
-      </footer>
-    </form>
-  </dialog>
-  <dialog id="removeDocumentDialog" aria-labelledby="removeDocumentTitle">
-    <form id="removeDocumentForm">
-      <h2 id="removeDocumentTitle">Remove this document?</h2>
-      <p id="removeDocumentName"></p>
-      <p>The stored original, captured text, and review history will be removed from this library.</p>
-      <p id="removeDocumentStatus" role="status"></p>
-      <footer>
-        <button id="cancelRemoveBtn" class="secondary" type="button" autofocus>Cancel</button>
-        <button id="confirmRemoveBtn" class="secondary danger" type="submit">Remove document</button>
-      </footer>
-    </form>
-  </dialog>
-  <input id="filePicker" type="file" accept=".txt,.md,.pdf,text/plain,text/markdown,application/pdf" multiple hidden>
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/docswallow/app.js" defer></script>
+  </nav>
+
+  <section class="hero">
+    <div class="hero-content">
+      <span class="hero-eyebrow">Research library for teams</span>
+      <h1>Collect, search, and review your sources in <span class="accent">one place</span></h1>
+      <p class="lead">Upload PDFs, text, and markdown files. DocSwallow extracts the text, lets you search across every document, and tracks your review decisions — so nothing gets lost between reading and writing.</p>
+      <div class="hero-actions">
+        <a href="login.html" class="btn-primary">Open your library →</a>
+        <a href="#features" class="btn-outline">Explore features</a>
+      </div>
+      <div class="hero-stats">
+        <div class="stat"><strong>100%</strong><span>local, private storage</span></div>
+        <div class="stat"><strong>OCR</strong><span>for scanned PDFs</span></div>
+        <div class="stat"><strong>Semantic</strong><span>hybrid search</span></div>
+      </div>
+    </div>
+    <div class="hero-visual">
+      <div class="hero-card">
+        <h4>How it works</h4>
+        <p>Upload any document, and DocSwallow handles the rest — extraction, indexing, review, and export.</p>
+        <div class="feature-row">Upload PDFs, TXT, Markdown</div>
+        <div class="feature-row">Text extraction + OCR for scans</div>
+        <div class="feature-row">Semantic + keyword search</div>
+        <div class="feature-row">Review workflow per document</div>
+        <div class="feature-row">Export CSL, BibTeX, RIS, ZIP</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="features">
+    <div class="section-head">
+      <span class="section-eyebrow">Everything your library needs</span>
+      <h2>Features built for research</h2>
+      <p class="lead" style="margin-top: 12px;">From first upload to final bibliography, DocSwallow keeps your sources organized, searchable, and citable.</p>
+    </div>
+    <div class="features-grid">
+      <div class="feature-card">
+        <div class="feature-icon" aria-hidden="true">📄</div>
+        <h3>Universal uploads</h3>
+        <p>Drag and drop PDFs, Markdown, and plain text. Files are stored privately with content-addressed storage — duplicates are detected automatically.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon" aria-hidden="true">🔍</div>
+        <h3>Hybrid search</h3>
+        <p>Keyword search for exact matches, plus semantic search that finds concepts even when the wording differs. Search inside scanned PDFs with OCR.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon" aria-hidden="true">✅</div>
+        <h3>Review workflow</h3>
+        <p>Mark each source as checked, needs correction, or pending. Track review state across your whole library so nothing slips through.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon" aria-hidden="true">📚</div>
+        <h3>Collections</h3>
+        <p>Group documents into themed collections. Export any collection as BibTeX, RIS, CSL-JSON, or a ZIP of originals.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon" aria-hidden="true">🤖</div>
+        <h3>Sentence-transformers</h3>
+        <p>AI-powered embeddings rank results by meaning, not just keywords. Find the right passage even when you don't remember the exact terms.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon" aria-hidden="true">📥</div>
+        <h3>Batch inbox import</h3>
+        <p>Drop files into a local inbox folder, scan it, and import the ones you want — with duplicate detection built in.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="testimonials section">
+    <div class="section-head" style="max-width: 100%;">
+      <span class="section-eyebrow">Trusted by researchers</span>
+      <h2>What our users say</h2>
+    </div>
+    <div class="testimonial-grid">
+      <div class="testimonial">
+        <p class="quote">"DocSwallow cut my literature review time in half. The semantic search finds papers I would have missed with keyword search alone."</p>
+        <div class="author">
+          <div class="avatar">SR</div>
+          <div class="author-info">
+            <h4>Sarah Chen</h4>
+            <span>PhD Student, University of Edinburgh</span>
+          </div>
+        </div>
+      </div>
+      <div class="testimonial">
+        <p class="quote">"The review workflow is exactly what our team needed. We can see at a glance which sources are verified and which need correction."</p>
+        <div class="author">
+          <div class="avatar">RM</div>
+          <div class="author-info">
+            <h4>Richard M.</h4>
+            <span>Health Policy Consultant</span>
+          </div>
+        </div>
+      </div>
+      <div class="testimonial">
+        <p class="quote">"Exporting to BibTeX and RIS saves me hours before every submission. No more manually reformatting citations."</p>
+        <div class="author">
+          <div class="avatar">YD</div>
+          <div class="author-info">
+            <h4>Yajun D.</h4>
+            <span>PhD Candidate, University of Otago</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="cta">
+      <h2>Ready to organize your research?</h2>
+      <p>Start with a free library. Upgrade when you need more storage, team collaboration, or priority support.</p>
+      <div class="cta-actions">
+        <a href="login.html" class="btn-white">Get started free →</a>
+        <a href="pricing.html" class="btn-outline" style="color:#fff; border-color:rgba(255,255,255,0.4);">View pricing</a>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <div class="brand-mark" aria-hidden="true">DS</div>
+        DocSwallow
+      </div>
+      <p class="footer-p">Your private research library. Collect, search, review, and cite — all in one place.</p>
+      <div class="footer-col">
+        <h4>Product</h4>
+        <ul>
+          <li><a href="#features">Features</a></li>
+          <li><a href="pricing.html">Pricing</a></li>
+          <li><a href="about.html">About</a></li>
+          <li><a href="app.html">Open App</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Company</h4>
+        <ul>
+          <li><a href="about.html">About us</a></li>
+          <li><a href="contact.html">Contact</a></li>
+          <li><a href="login.html">Login</a></li>
+          <li><a href="#">Privacy</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Legal</h4>
+        <ul>
+          <li><a href="#">Terms of Service</a></li>
+          <li><a href="#">Privacy Policy</a></li>
+          <li><a href="#">Cookie Policy</a></li>
+          <li><a href="#">Security</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 DocSwallow. All rights reserved.</span>
+      <span style="display:flex; gap:16px;">
+        <a href="#" style="color:var(--muted);">Twitter</a>
+        <a href="#" style="color:var(--muted);">GitHub</a>
+        <a href="#" style="color:var(--muted);">Email</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    const menuBtn = document.getElementById('menuBtn');
+    const navLinks = document.getElementById('navLinks');
+    menuBtn.addEventListener('click', () => {
+      navLinks.classList.toggle('active');
+    });
+    // Close menu when clicking a link (mobile)
+    navLinks.querySelectorAll('a').forEach(a => {
+      a.addEventListener('click', () => navLinks.classList.remove('active'));
+    });
+  </script>
 </body>
 </html>
